@@ -148,10 +148,14 @@ host-side remediation, not a fix.
 
 Found during this audit and left open on purpose (no change here):
 
-- **Rollover has no alias.** The `hot` state's `rollover` action needs
-  `plugins.index_state_management.rollover_alias`, and the collectors write a
-  concrete index rather than an alias. Fixing that changes the index layout
-  and the migration of live indices, which needs its own ADR.
+- **Rollover has no alias (verified live).** The `hot` state's `rollover`
+  action needs `plugins.index_state_management.rollover_alias`, and the
+  collectors write a concrete index rather than an alias. On a fresh
+  deployment every integration index reports `attempt_rollover` failed:
+  "Missing rollover_alias index setting". A failed step never transitions, so
+  `delete` is never reached either, with or without the snapshot step. Fixing
+  this changes the index layout and needs a migration of live indices, so it
+  gets its own ADR: #201.
 - **Spec 2.0 packages (Mesh path, ADR-074)** create their data stream before
   the saved objects, so #199 already gives their patterns fields at install.
   The status contract covers the cluster target of 1.x packages. Extending it
