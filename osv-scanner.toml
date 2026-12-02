@@ -1,0 +1,20 @@
+# osv-scanner — the config OpenSSF Scorecard / OSV.dev reads when scanning this
+# repository. Scorecard and OSV do not read deny.toml, so advisories this
+# project has reviewed and accepted must be restated here, or they keep
+# counting against the Vulnerabilities check.
+#
+# This file mirrors the `[advisories] ignore` block in deny.toml: same ids,
+# same reasons, verbatim. The two are kept in sync by hand — when you add or
+# drop an accepted advisory in one file, make the same change in the other.
+
+[[Ignored]]
+id = "RUSTSEC-2024-0449"
+reason = "via kube-client's serde_yaml; no safe upgrade available"
+
+[[Ignored]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono unmaintained; via k8s-openapi 0.26 (kube 2.x), no safe upgrade without the kube 3 migration"
+
+[[Ignored]]
+id = "RUSTSEC-2026-0600"
+reason = "openssl-tls only; we use rustls-tls and ban openssl-sys; fix needs kube >= 4.2.1"

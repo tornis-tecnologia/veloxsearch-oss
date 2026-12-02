@@ -14,6 +14,8 @@ all-features = true
 # the decision to ship anyway should be a visible `ignore` entry with a reason,
 # not a silent pass.
 yanked = "deny"
+# Keep in sync with osv-scanner.toml ([[Ignored]]): Scorecard/OSV data reads that
+# file, not this one.
 ignore = [
     # unsafe-libyaml (archived upstream, no safe upgrade) comes in through
     # serde_yaml, which kube-client 2.x depends on unconditionally. Revisit when
