@@ -1,0 +1,37 @@
+name: REUSE
+
+# REUSE (FSFE, spec 3.2) lint: machine-readable copyright and licence info
+# for every file in the tree (#235). This complements the "SPDX headers" job
+# in ci.yml — the inline headers that job enforces via
+# .github/scripts/check-headers.sh stay the stricter gate for source files;
+# this lint additionally proves the REUSE.toml blanket, the vendored-file
+# annotations and the LICENSES/ texts are coherent (REUSE.toml documents how
+# the two layers divide the work). Hand-rolled rather than fsfe/reuse-action:
+# the check is a pip package, so the only thing to pin is the tool itself,
+# which matches this repo's hand-rolled-check style.
+#
+# Making this a required status check is a branch-protection setting change,
+# deliberately out of scope here — the branch-protection card owns it.
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  reuse:
+    name: REUSE lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the REUSE tool
+        # Pinned to the version this change was verified with locally; bump
+        # deliberately — a new tool version can change lint verdicts.
+        run: pip install reuse==6.3.0
+      - name: Lint
+        run: reuse lint
