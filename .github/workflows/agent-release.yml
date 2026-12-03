@@ -138,7 +138,7 @@ jobs:
           digest=$(python3 -c 'import json;print(json.load(open("meta.json"))["containerimage.digest"])')
           echo "$digest" > "dist/digest-${{ matrix.arch }}"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: agent-${{ matrix.arch }}
           path: dist/
@@ -154,7 +154,7 @@ jobs:
       id-token: write   # keyless cosign
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           pattern: agent-*
           merge-multiple: true
