@@ -995,9 +995,22 @@ button.badge { cursor: pointer; }
 /* ============================================================
    Alert tray (top-right): persistent alerts as popups, the bell for the
    muted ones, then the toast — one column, newest at the bottom.
+
+   The column starts BELOW the view's page header (#224). A deployment
+   header keeps its ⋯ menu (Restart / Delete) in the top-right corner, the
+   same corner the popups occupy, so a popup over it ate the click. The
+   tray's box stays anchored to the corner — it is `top: 0` and click-through
+   (pointer-events: none) — and `--tray-top`, the header's measured bottom
+   edge (alerts.jsx), pushes only the popups down, so the header's controls
+   are never covered and never intercepted.
+
+   `z-index: 100` is above the page and its sticky bars (20-90) and BELOW
+   `.menu-list` (120): a dropdown opened from the header has to paint over a
+   popup, or opening the ⋯ menu would just move the obstruction.
    ============================================================ */
 .alert-tray {
-  position: fixed; top: 14px; right: 16px; z-index: 200;
+  position: fixed; top: 0; right: 16px; z-index: 100;
+  padding-top: var(--tray-top, calc(var(--topbar-h) + 14px));
   display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
   width: min(440px, calc(100vw - 32px)); pointer-events: none;
 }
