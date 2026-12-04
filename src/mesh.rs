@@ -1043,6 +1043,17 @@ pub async fn save_policy(
     Ok(revision)
 }
 
+/// The failure of one half of a Spec 2.0 compile, wearing the save's context.
+///
+/// Kept as `anyhow` CONTEXT and never flattened into a string (#202): the API
+/// tells a draft the compiler REFUSED (a 400 the caller can act on) from a
+/// failure of ours (a 500) by `compile2::Error`'s type, so the type must
+/// survive the wrapping. `{e:#}` renders the same words a `{e}` in an
+/// `anyhow!` did — "compiling policy <id>: <refusal>".
+fn compile_failed(what: &str, policy_id: &str, e: velox_policy::compile2::Error) -> anyhow::Error {
+    anyhow::Error::new(e).context(format!("{what} policy {policy_id}"))
+}
+
 /// The Spec 2.0 save (ADR-074): resolve each activation's version in the
 /// registry index, fetch and verify the package (signature, then inventory),
 /// check it against the vendored plugin catalogue, compile the YAML and the
@@ -1097,14 +1108,18 @@ async fn save_policy_v2(
             activation: a,
         })
         .collect();
+    // Kept as CONTEXT, never flattened into a string (#202): the compile
+    // error is `compile2::Error` (one type for YAML and backend), and the API
+    // classifies a refusal by that TYPE — a `{e}` in `anyhow!` would erase it
+    // and a draft the compiler refuses would answer 500.
     let compiled = compile2::compile(&activated, &ctx, catalog)
-        .map_err(|e| anyhow::anyhow!("compiling policy {}: {e}", draft.id))?;
+        .map_err(|e| compile_failed("compiling", &draft.id, e))?;
     let backends = packages
         .iter()
         .zip(&activations)
         .map(|(p, a)| backend2::compile(p, a, &ctx.checks()))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("compiling the backend of policy {}: {e}", draft.id))?;
+        .map_err(|e| compile_failed("compiling the backend of", &draft.id, e))?;
 
     // Secrets: every referenced id needs a value, typed now or already held.
     // `policy_secret_ids` fails for a policy the Mesh does not have yet —
@@ -1385,6 +1400,45 @@ mod tests {
             body,
             serde_json::json!({ "deployment_ns": "ns", "deployment": "a" })
         );
+    }
+
+    /// #202: the context a compile failure wears must not EAT its type —
+    /// `api::mesh_err` answers a refused draft 400 (not 500) by downcasting to
+    /// `compile2::Error`, so `compile_failed` has to leave it in the chain and
+    /// keep the words the old flattened string had.
+    #[test]
+    fn a_compile_failure_keeps_its_type_under_the_save_s_context() {
+        let err = compile_failed(
+            "compiling",
+            "demo",
+            velox_policy::compile2::Error(
+                "pkg/metrics: metrics stream needs an OTLP endpoint on the policy".into(),
+            ),
+        );
+        assert_eq!(
+            format!("{err:#}"),
+            "compiling policy demo: pkg/metrics: \
+             metrics stream needs an OTLP endpoint on the policy"
+        );
+        assert!(
+            err.downcast_ref::<velox_policy::compile2::Error>()
+                .is_some(),
+            "flattened to a string, the API could only answer 500"
+        );
+
+        let backend = compile_failed(
+            "compiling the backend of",
+            "demo",
+            velox_policy::compile2::Error("pkg/logs: reference to unknown stream \"nope\"".into()),
+        );
+        assert_eq!(
+            format!("{backend:#}"),
+            "compiling the backend of policy demo: pkg/logs: \
+             reference to unknown stream \"nope\""
+        );
+        assert!(backend
+            .downcast_ref::<velox_policy::compile2::Error>()
+            .is_some());
     }
 
     /// The draft carries endpoint IDS (ADR-072 amendment 2), never an address:

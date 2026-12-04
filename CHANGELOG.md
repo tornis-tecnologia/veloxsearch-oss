@@ -54,6 +54,16 @@ are called out explicitly.
 - **ROADMAP** lists what shipped since 0.8, records stopping a deployment
   (hibernation) as an open question, and no longer says the SPA has no router.
 
+### Fixed
+- **Saving a policy the compiler refuses answers 400, not 500.**
+  `POST /api/mesh_save_policy` reported a validation refusal — for example an
+  enabled metrics stream with no OTLP endpoint on the policy — as a server
+  fault, so the console, API clients and error-rate monitoring all read it as
+  ours to fix. `mesh_err` now classifies a refusal by the compiler's error
+  TYPE (`compile2::Error`, shared by the YAML and backend halves, and the typed
+  Spec 2.0 package contract) instead of matching its message text; I/O,
+  OpenSearch and Mesh transport failures stay 500.
+
 ## [0.16.1] - 2026-12-01
 
 ### Changed
