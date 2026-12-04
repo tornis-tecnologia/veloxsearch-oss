@@ -2622,12 +2622,31 @@ mod server {
     /// operator's 400, not a 500 of ours.
     fn mesh_err(e: anyhow::Error) -> ApiError {
         let msg = format!("{e:#}");
-        // The Mesh's refusals, and the package contract's (`velox_integrations::
-        // Error::{Variable, Input}`: an input the package does not declare, a
-        // required value missing, a host-only variable given for the cluster)
-        // are the caller's to fix, not ours.
-        // ...and so is a policy that names no endpoint, or one the settings no
-        // longer hold (`mesh::resolve_endpoints`, ADR-072 amendment 2).
+        // #202: a policy the COMPILER refuses ("metrics stream needs an OTLP
+        // endpoint on the policy") is the caller's to fix, and its type says
+        // so. `save_policy_v2` keeps the compile error in the chain as
+        // context ("compiling policy <id>: …"), so the refusal is classified
+        // by TYPE — `compile2::Error` is backend2's type too, one error for
+        // both halves of a Spec 2.0 compile — never by matching its sentence.
+        // A Spec 2.0 package-contract refusal (`Spec2Error`) is typed the
+        // same way; only its `Io` face stays ours, because a package file that
+        // could not be read is not something the draft can mend.
+        let compile_refusal = e.downcast_ref::<velox_policy::compile2::Error>().is_some();
+        let contract_refusal = matches!(
+            e.downcast_ref::<velox_integrations::spec2::Spec2Error>(),
+            Some(err) if !matches!(err, velox_integrations::spec2::Spec2Error::Io { .. })
+        );
+        if compile_refusal || contract_refusal {
+            return ApiError::bad_request(msg);
+        }
+        // The rest are TEXT here only because no surviving type is left to
+        // read: the Mesh's own refusals arrive as the transport's words, the
+        // 1.x package contract (`CompileError::{Variable, Input}`: an input
+        // the package does not declare, a required value missing, a host-only
+        // variable given for the cluster) is still flattened by `save_policy`,
+        // and `mesh::resolve_endpoints` (ADR-072 amendment 2) bails with
+        // strings — a policy that names no endpoint, or one the settings no
+        // longer hold. `#[test] the_mesh_s_own_refusals_stay_400` holds them.
         if msg.contains("the Mesh answered 400")
             || msg.contains("the Mesh answered 404")
             || msg.contains("variable `")
@@ -3806,6 +3825,81 @@ mod server {
         #[test]
         fn every_mounted_route_is_declared() {
             let _ = routes();
+        }
+
+        /// #202: a policy the compiler refuses (`metrics stream needs an OTLP
+        /// endpoint on the policy`) is the CALLER's error — a 400 carrying the
+        /// compiler's own words, which is what the operator, the console and
+        /// the client need to fix the draft. A failure installing the compiled
+        /// backend on OpenSearch is ours and stays a 500. The two are told
+        /// apart by the error TYPE in the chain, exactly as `save_policy_v2`
+        /// now leaves it ("compiling policy <id>: …"), not by its sentence.
+        #[test]
+        fn a_compile_refusal_is_400_and_an_install_failure_is_500() {
+            // The Spec 2.0 YAML half: compile2::compile's refusal.
+            let refusal = anyhow::Error::new(velox_policy::compile2::Error(
+                "pkg/metrics: metrics stream needs an OTLP endpoint on the policy".into(),
+            ))
+            .context("compiling policy demo");
+            let err = mesh_err(refusal);
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert!(
+                err.message
+                    .contains("metrics stream needs an OTLP endpoint on the policy"),
+                "the compiler's refusal reaches the caller: {}",
+                err.message
+            );
+
+            // The backend half shares the type, so it classifies the same way.
+            let backend = anyhow::Error::new(velox_policy::compile2::Error(
+                "pkg/logs: reference to unknown stream \"nope\"".into(),
+            ))
+            .context("compiling the backend of policy demo");
+            assert_eq!(mesh_err(backend).status, StatusCode::BAD_REQUEST);
+
+            // A package-contract refusal is typed too — 400 …
+            let contract = anyhow::Error::new(velox_integrations::spec2::Spec2Error::Invalid {
+                file: "streams/logs/stream.yaml".into(),
+                reason: "input \"x\" does not run on linux (R5)".into(),
+            })
+            .context("policy demo: package pkg");
+            assert_eq!(mesh_err(contract).status, StatusCode::BAD_REQUEST);
+
+            // … but the contract's Io face is a file WE could not read: 500.
+            let io = anyhow::Error::new(velox_integrations::spec2::Spec2Error::Io {
+                what: "streams/logs/stream.yaml".into(),
+                source: std::io::Error::other("no such file"),
+            })
+            .context("policy demo: package pkg");
+            assert_eq!(mesh_err(io).status, StatusCode::INTERNAL_SERVER_ERROR);
+
+            // Installing the compiled backend touches OpenSearch: transport,
+            // not the draft. 500, context intact for the log reader.
+            let install = anyhow::Error::new(std::io::Error::other("connection refused"))
+                .context("installing the backend of pkg@1.0.0 on demo");
+            let err = mesh_err(install);
+            assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(
+                err.message.contains("installing the backend of pkg@1.0.0"),
+                "the 500 keeps its chain: {}",
+                err.message
+            );
+        }
+
+        /// The refusals `mesh_err` still matches by text (#202 left them
+        /// alone): the Mesh's own 400/404, and `resolve_endpoints`' "no
+        /// endpoint named" — a bare `anyhow` string from the transport, with
+        /// no type to downcast to.
+        #[test]
+        fn the_mesh_s_own_refusals_stay_400() {
+            for message in [
+                "the Mesh answered 400: not a policy of this deployment",
+                "policy demo cannot be saved: names no OpenSearch endpoint",
+            ] {
+                let err = mesh_err(anyhow::anyhow!("{message}"));
+                assert_eq!(err.status, StatusCode::BAD_REQUEST, "{message}");
+                assert!(err.message.contains(message));
+            }
         }
 
         fn recency(timed: u64, recent: u64, newest: Option<&str>) -> crate::recipes::Recency {
