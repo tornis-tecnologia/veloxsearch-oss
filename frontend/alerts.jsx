@@ -24,12 +24,14 @@
    Without a tray in the DOM (the bootstrap screen, a test that mounts one
    view) a `Popup` renders in place as a `Banner`, so the fact is never lost.
    ============================================================ */
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { Banner, Btn, Icon } from "./ui.jsx";
 
 const KEY = "velox-muted-alerts";
 const TRAY_ID = "alert-tray";
+/* The gap between the page header's bottom edge and the first popup. */
+const TRAY_GAP = 12;
 
 function readMuted() {
   try {
@@ -91,15 +93,56 @@ function Popup({ id, tone = "warn", icon, title, children, action, testid, t }) 
   );
 }
 
+/* The tray hangs UNDER the page header, never over it (#224). The header's
+   right-hand actions — a deployment's ⋯ menu — sit in the same top-right
+   corner as the popups, and a popup on top of them swallowed the click: the
+   menu could not be opened until the operator muted the alerts.
+
+   The header's height is not a constant, so it is measured instead of guessed:
+   a view with a `lead` paragraph runs taller, and at 720px and below
+   `.ph-actions` wraps onto its own row. `--tray-top` (the header's bottom edge
+   plus a gap) is written to the tray element and consumed by `.alert-tray` as
+   its top padding, so the tray's own box stays anchored to the corner while
+   its column starts below the header. No dependency array: every commit —
+   navigation, language, resize — re-measures against the header now on screen. */
+function useTrayOffset(ref) {
+  useLayoutEffect(() => {
+    let observed = null;
+    // The header is re-created per view and can change height after the commit
+    // that mounted it (a wrapped actions row, a late-arriving fact, a webfont),
+    // so the element on screen is observed, not just read once.
+    const ro = new ResizeObserver(() => measure());
+    function measure() {
+      const tray = ref.current;
+      if (!tray) return;
+      // The topbar is sticky and stays put; once the header scrolls away the
+      // popups stop under it instead of climbing back over the page.
+      const topbar = document.querySelector(".topbar");
+      const head = document.querySelector(".page-head");
+      if (head && head !== observed) { ro.disconnect(); ro.observe(head); observed = head; }
+      const floor = topbar ? topbar.getBoundingClientRect().bottom : 0;
+      const bottom = head ? Math.max(floor, head.getBoundingClientRect().bottom) : floor;
+      tray.style.setProperty("--tray-top", `${Math.max(0, Math.round(bottom + TRAY_GAP))}px`);
+    }
+    measure();
+    window.addEventListener("resize", measure);
+    // Web fonts land after first paint and change the header's height.
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure).catch(() => {});
+    return () => { ro.disconnect(); window.removeEventListener("resize", measure); };
+  });
+}
+
 /* The tray: the popups' host, the bell for the muted ones, and whatever the
    shell puts after them (the toast), in one column in the corner. */
 function AlertTray({ t, children }) {
   useAlertStore();
+  const trayRef = useRef(null);
+  useTrayOffset(trayRef);
   const [open, setOpen] = useState(false);
   const mutedHere = [...mounted.entries()].filter(([id]) => isMuted(id));
   useEffect(() => { if (mutedHere.length === 0) setOpen(false); }, [mutedHere.length]);
   return (
-    <div className="alert-tray" data-testid="alert-tray">
+    <div className="alert-tray" ref={trayRef} data-testid="alert-tray">
       <div id={TRAY_ID} className="alert-stack" />
       {mutedHere.length > 0 && (
         <div className="alert-bell-wrap">
