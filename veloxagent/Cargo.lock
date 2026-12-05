@@ -1495,6 +1495,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tokio",
  "velox-opamp",
  "velox-policy",

@@ -25,6 +25,7 @@
 //! velox-agent version
 //! ```
 
+mod inotify;
 mod preflight;
 mod runtime;
 mod supervisor;
@@ -95,14 +96,29 @@ async fn main() {
         // Implemented, because it is what makes ADR-069's bargain checkable:
         // the operator installs the engine, so the agent must be able to say
         // whether this host is ready before anything is enrolled.
+        //
+        // Exit status: 0 ready, 1 the engine cannot be driven, 3 the engine is
+        // fine but the kernel's inotify limits cannot carry the policy on
+        // disk. `deploy/install.sh` reads 3 as a refusal to start a host that
+        // would only crash-loop (#206) while 1 stays a warning for an install
+        // that has not put Fluent Bit there yet.
         Some("doctor") => {
-            for line in runtime::state_report(&runtime::Paths::from_env()) {
+            let paths = runtime::Paths::from_env();
+            for line in runtime::state_report(&paths) {
                 println!("{line}");
             }
             let verdict = preflight::probe();
             println!("{}", verdict.message());
+            // #206: the engine's `tail` inputs cost one inotify instance each
+            // and one watch per watched file, and exhausting them makes the
+            // engine exit *after* the apply — no dry-run can see it. This can.
+            let inotify = inotify::check_file(&paths.engine().live);
+            println!("{}", inotify.message());
             if !verdict.usable() {
                 std::process::exit(1);
+            }
+            if !inotify.ok() {
+                std::process::exit(3);
             }
         }
         _ => {
