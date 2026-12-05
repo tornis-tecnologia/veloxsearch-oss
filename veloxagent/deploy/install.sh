@@ -448,6 +448,26 @@ as_service_user() {
   fi
 }
 
+# --------------------------------------------------------- inotify preflight
+# The engine's `tail` inputs cost the kernel: one inotify instance per tail
+# input and one watch per watched file, both charged to this service's user.
+# On the kernel defaults a policy with many tail inputs runs the engine out of
+# them, Fluent Bit exits with EMFILE, the agent restarts it and it exits again
+# — the host looks healthy while no logs flow (#206). The engine's failure
+# comes after the apply, so no dry-run catches it; `velox-agent doctor` checks
+# the limits against the configuration actually on disk and exits 3 when it
+# cannot fit. On a first install there is no policy yet and doctor says so
+# rather than inventing a number; on an upgrade or a re-run it refuses here,
+# before the service is enabled, with the sysctl line to run.
+set +e
+inotify_report="$(as_service_user "$ROOT/bin/velox-agent" doctor 2>&1)"
+inotify_rc=$?
+set -e
+if [ "$inotify_rc" -eq 3 ]; then
+  printf '%s\n' "$inotify_report" | sed 's/^/    /'
+  die "this kernel's inotify limits cannot carry the configuration on this host: set the sysctl line above, then re-run this installer"
+fi
+
 # ------------------------------------------------------------------ enrol
 if [ -n "$TOKEN" ]; then
   if [ -f "$ROOT/state/identity.json" ] && [ "$REENROLL" -eq 0 ]; then
