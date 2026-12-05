@@ -50,3 +50,19 @@ updates:
       interval: monthly
     commit-message:
       prefix: "deps(image)"
+
+  - package-ecosystem: docker
+    directory: "/deploy/mesh"
+    target-branch: develop
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "deps(image)"
+
+  - package-ecosystem: docker
+    directory: "/veloxagent/deploy/docker"
+    target-branch: develop
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "deps(image)"

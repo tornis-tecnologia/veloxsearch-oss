@@ -714,6 +714,10 @@ pub struct Stream {
     pub backend: Option<Backend>,
     #[serde(default)]
     pub since: Option<String>,
+    /// The normalization family (registry spec §16.2). Absent = a stream not
+    /// yet migrated: it keeps the `veloxagent-` names of §8.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<crate::normalization::Schema>,
 }
 
 impl Stream {
@@ -879,9 +883,22 @@ impl Package {
         self.text(&format!("streams/{}/{asset}", stream.id))
     }
 
-    /// The artifact name `N` of a stream (ADR-074 decision 3).
+    /// The name the stream's agent output writes to: the data stream
+    /// `<type>-<dataset>-default` of a normalized stream (spec §16.3), else
+    /// the artifact name `N` (ADR-074 decision 3).
     pub fn artifact_name(&self, stream: &Stream) -> String {
-        artifact_name(&stream.id, &self.manifest.id, self.manifest.major())
+        match self.names(stream) {
+            Some(n) => n.data_stream,
+            None => artifact_name(&stream.id, &self.manifest.id, self.manifest.major()),
+        }
+    }
+
+    /// Every name a normalized stream owns; `None` for a stream without
+    /// `schema:`.
+    pub fn names(&self, stream: &Stream) -> Option<crate::normalization::Names> {
+        stream.schema.as_ref().map(|sc| {
+            crate::normalization::names(&self.manifest.id, &self.manifest.version, &stream.id, sc)
+        })
     }
 
     /// The Fluent Bit tag of a stream.
@@ -1140,6 +1157,68 @@ impl Package {
                     f,
                     format!("artifact name {n:?} is not a valid index name (R22)"),
                 ));
+            }
+        }
+        self.check_schema(f, s)
+    }
+
+    /// R25, the part that needs no vocabulary walk (spec §16.2): a family
+    /// only on a `logs` stream with a backend, OCSF classes only (and always)
+    /// on `ocsf`, every class one the vendored base knows (unknown and
+    /// deprecated classes have no `@base`), and a dataset that is not Data
+    /// Prepper's. The registry's validator holds R26–R29 (field vocabulary,
+    /// envelope, types); the core trusts the signature for those.
+    fn check_schema(&self, f: &str, s: &Stream) -> Result<()> {
+        use crate::normalization::{dataset_is_valid, has_base_component_template, Family};
+        let Some(sc) = &s.schema else { return Ok(()) };
+        if s.event_type != EventType::Logs {
+            return Err(invalid(
+                f,
+                format!(
+                    "schema.family {} needs event_type logs, not {} (R25)",
+                    sc.family.name(),
+                    s.event_type.name()
+                ),
+            ));
+        }
+        if s.backend.is_none() {
+            return Err(invalid(f, "a normalized stream needs a backend (R25)"));
+        }
+        match sc.family {
+            Family::Otel if !sc.ocsf_classes.is_empty() => {
+                return Err(invalid(f, "ocsf_classes only with family ocsf (R25)"));
+            }
+            Family::Ocsf if sc.ocsf_classes.is_empty() => {
+                return Err(invalid(f, "family ocsf needs ocsf_classes (R25)"));
+            }
+            _ => {}
+        }
+        let mut seen = BTreeSet::new();
+        for c in &sc.ocsf_classes {
+            if !seen.insert(c) {
+                return Err(invalid(f, format!("ocsf_classes repeats {c} (R25)")));
+            }
+            let base = crate::normalization::ocsf_base_template(*c);
+            if !has_base_component_template(&base) {
+                return Err(invalid(
+                    f,
+                    format!("OCSF class {c} is unknown or deprecated in the vendored base (R25)"),
+                ));
+            }
+        }
+        let names = self.names(s).expect("schema is set");
+        if !dataset_is_valid(&names.dataset) {
+            return Err(invalid(
+                f,
+                format!(
+                    "dataset {:?} is not <package>.<stream> or is reserved (R25)",
+                    names.dataset
+                ),
+            ));
+        }
+        for n in [&names.data_stream, &names.pipeline] {
+            if n.len() > MAX_INDEX_NAME || !is_index_name(n) {
+                return Err(invalid(f, format!("{n:?} is not a valid index name (R22)")));
             }
         }
         Ok(())
@@ -2871,7 +2950,15 @@ params:
                     .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
                 for s in &pkg.streams {
                     if s.event_type.has_opensearch_backend() {
-                        assert!(pkg.artifact_name(s).starts_with("veloxagent-"));
+                        let n = pkg.artifact_name(s);
+                        match &s.schema {
+                            None => assert!(n.starts_with("veloxagent-"), "{n}"),
+                            Some(_) => assert!(
+                                (n.starts_with("logs-") || n.starts_with("ocsf-"))
+                                    && n.ends_with("-default"),
+                                "{n}"
+                            ),
+                        }
                     }
                 }
                 checked += 1;

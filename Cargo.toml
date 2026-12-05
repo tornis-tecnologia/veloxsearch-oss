@@ -168,3 +168,10 @@ ssr = [
     "dep:base64",
     "dep:aws-lc-rs",
 ]
+
+[dev-dependencies]
+# Tests only: proves the collector's regex grant (os_agent_user,
+# normalization::GRANT_PATTERN) matches what OpenSearch security would — the
+# same crate is already in the tree through jsonpath-rust (kube), so nothing new
+# is downloaded or built for the binary.
+regex = "1.12"

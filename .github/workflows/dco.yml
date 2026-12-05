@@ -1,0 +1,131 @@
+name: DCO
+
+# The DCO is not new — CONTRIBUTING.md § "Developer Certificate of Origin"
+# has required a Signed-off-by on every commit since the beginning — but it
+# was enforced by review discipline alone, and it lost: 23 of the last 30
+# commits on develop are unsigned (#234). This makes the rule mechanical:
+# every commit a change adds must carry a Signed-off-by trailer matching its
+# commit author — the exact line `git commit -s` appends.
+#
+# Deliberate behaviour change, announced in #234: unsigned PRs go red from
+# here on, existing maintainer habits included. That is the point — the
+# remedy is one command, spelled out in the failure output, not a negotiation.
+
+on:
+  # pull_request (never pull_request_target): the check needs no secrets and
+  # must run against the PR's own commits in their own context.
+  pull_request:
+  push:
+    # develop only: a PR's merge push re-checks the commits it just landed,
+    # and a direct push that skipped a PR is the discipline this lane exists
+    # for. main is release-only and is reached from develop (see ci.yml).
+    branches: [develop]
+
+# Same rationale as ci.yml: a newer push supersedes the stale run, and the
+# runners are shared.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    name: Developer Certificate of Origin
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: the range below needs the merge commit's parents and
+      # the base branch's tip, not only the pushed tip.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Every commit in the range is signed off by its author
+        env:
+          # github.event.before exists only on push; it is all zeros when the
+          # branch was created or force-pushed.
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          # The range to judge. On pull_request, HEAD is the PR's merge
+          # commit, so `base..HEAD --no-merges` is precisely the PR's own
+          # commits: the merge commit checkout leaves at HEAD — and any merge
+          # commit the PR itself carries, e.g. develop merged into the branch
+          # — is excluded, as is everything already on the base branch. On
+          # push, the commits this push added, when the payload's "before"
+          # SHA makes that derivable.
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              base="$GITHUB_BASE_REF"
+              git fetch origin "+refs/heads/$base:refs/remotes/origin/$base"
+              git rev-parse --verify --quiet "refs/remotes/origin/$base" >/dev/null \
+                || { echo "::error::base branch $base could not be fetched"; exit 1; }
+              range="origin/$base..HEAD"
+              ;;
+            push)
+              before="$BEFORE_SHA"
+              if [ -z "$before" ] || printf '%s' "$before" | grep -qxE '0+'; then
+                echo "::notice::push carries no usable 'before' SHA (branch creation or force push): the pushed range is not derivable, skipping. PRs remain covered by the pull_request lane."
+                exit 0
+              fi
+              if ! git merge-base --is-ancestor "$before" HEAD; then
+                echo "::notice::'before' $before is not an ancestor of HEAD (force push): the pushed range is not derivable, skipping. PRs remain covered by the pull_request lane."
+                exit 0
+              fi
+              base="${GITHUB_REF#refs/heads/}"
+              range="$before..HEAD"
+              ;;
+            *)
+              echo "DCO check not defined for event '$GITHUB_EVENT_NAME'" >&2
+              exit 1
+              ;;
+          esac
+
+          # A commit passes when one of its Signed-off-by trailers equals
+          # `<author name> <author email>`. A commit may legitimately carry
+          # several sign-offs (e.g. one picked up when re-submitting someone
+          # else's patch); any one matching the author satisfies the DCO.
+          missing=()    # no Signed-off-by trailer at all
+          mismatched=() # trailers present, none matching the author
+          total=0
+          while IFS= read -r commit; do
+            total=$((total + 1))
+            author=$(git log -1 --pretty='format:%an <%ae>' "$commit")
+            signoffs=$(git log -1 --pretty='format:%(trailers:key=Signed-off-by,valueonly)' "$commit")
+            if [ -z "$signoffs" ]; then
+              missing+=("$commit")
+            elif ! printf '%s\n' "$signoffs" | grep -qxF -- "$author"; then
+              mismatched+=("$commit")
+            fi
+          done < <(git rev-list --no-merges "$range")
+
+          failed=0
+          for commit in "${missing[@]}"; do
+            author=$(git log -1 --pretty='format:%an <%ae>' "$commit")
+            echo "::error::DCO: commit $commit by $author has no Signed-off-by trailer"
+            failed=1
+          done
+          for commit in "${mismatched[@]}"; do
+            author=$(git log -1 --pretty='format:%an <%ae>' "$commit")
+            found=$(git log -1 --pretty='format:%(trailers:key=Signed-off-by,valueonly)' "$commit")
+            found=${found//$'\n'/; }
+            echo "::error::DCO: commit $commit by $author: no Signed-off-by matches the author (found: $found)"
+            failed=1
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            {
+              echo "These commits need a sign-off matching their author — see"
+              echo "CONTRIBUTING.md, \"Developer Certificate of Origin\":"
+              echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$base/CONTRIBUTING.md#developer-certificate-of-origin"
+              echo
+              echo "On the PR branch, re-sign and push again:"
+              echo "  git rebase --signoff \"origin/$base\""
+              echo "New commits get it for free with: git commit -s"
+            } >&2
+            exit 1
+          fi
+
+          echo "DCO: all $total commit(s) in $range carry a Signed-off-by matching their author"

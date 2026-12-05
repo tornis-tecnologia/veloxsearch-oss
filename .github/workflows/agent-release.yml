@@ -40,7 +40,7 @@ jobs:
       release: ${{ steps.check.outputs.release }}
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
       - id: check
@@ -75,11 +75,11 @@ jobs:
       run:
         working-directory: veloxagent
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: veloxagent
       - run: cargo fmt --all -- --check
@@ -102,9 +102,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     environment: release
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -138,7 +138,7 @@ jobs:
           digest=$(python3 -c 'import json;print(json.load(open("meta.json"))["containerimage.digest"])')
           echo "$digest" > "dist/digest-${{ matrix.arch }}"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-${{ matrix.arch }}
           path: dist/
@@ -153,18 +153,18 @@ jobs:
       contents: write   # the velox-agent-v* tag and its release; no branch
       id-token: write   # keyless cosign
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: agent-*
           merge-multiple: true
           path: dist
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Multi-arch manifest, signed
         env:
@@ -182,13 +182,15 @@ jobs:
 
       # install.sh verifies these: SHA256SUMS always, the bundle when cosign
       # is on the host (certificate identity = this workflow on this repo).
+      # .sigstore.json is the suffix OpenSSF Scorecard's Signed-Releases
+      # check recognizes; .bundle never was on its list (#232).
       - name: Checksums and blob signatures
         run: |
           set -euo pipefail
           cp veloxagent/deploy/install.sh dist/install.sh
           cd dist
           for f in *.tar.gz install.sh; do
-            cosign sign-blob --yes --bundle "$f.bundle" "$f" >/dev/null
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
           done
           sha256sum *.tar.gz install.sh > SHA256SUMS
 
@@ -208,7 +210,7 @@ jobs:
             echo "Image: \`$IMAGE_REF\`"
           } > NOTES.md
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: velox-agent-v${{ needs.gate.outputs.version }}
           target_commitish: ${{ github.sha }}

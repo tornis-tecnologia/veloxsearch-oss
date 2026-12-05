@@ -58,7 +58,7 @@ kubectl apply -f https://get.veloxsearch.ai/install.yml
 Depois abra `http://<ip-do-nó>:30080` (ou `kubectl -n veloxsearch-system
 port-forward svc/veloxsearch 3000:80` e <http://localhost:3000>) e crie a conta
 de admin — o app assume dali. Os dois caminhos em detalhe:
-[`docs/INSTALL.md`](docs/INSTALL.md), ou o
+[`docs/INSTALL.pt-BR.md`](docs/INSTALL.pt-BR.md), ou o
 [guia do usuário no site](https://get.veloxsearch.ai/docs/pt).
 
 ## Telas
@@ -212,7 +212,7 @@ detalhes internos, no [`docs/ARCHITECTURE.pt-BR.md`](docs/ARCHITECTURE.pt-BR.md)
 
 | | |
 |---|---|
-| [`docs/INSTALL.md`](docs/INSTALL.md) | Do zero à interface no ar: instalação por plataforma, mirrors privados, side-load, primeiro acesso, domínio e TLS próprios |
+| [`docs/INSTALL.pt-BR.md`](docs/INSTALL.pt-BR.md) | Do zero à interface no ar: instalação por plataforma, mirrors privados, side-load, primeiro acesso, domínio e TLS próprios |
 | [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) | O contrato de plataforma: R1–R8, verificações, mensagens de recusa, plataformas testadas |
 | [`docs/ARCHITECTURE.pt-BR.md`](docs/ARCHITECTURE.pt-BR.md) | Como o control plane é montado, e as duas convenções que sustentam tudo |
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | O ciclo local, e como rodar os testes que precisam de Postgres ou de um checkout do registry |

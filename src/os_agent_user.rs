@@ -101,13 +101,18 @@ fn legacy_secret_name(dep: &Deployment) -> String {
 /// 2a. **The same on `.ds-veloxagent-*`** — the backing indices of the
 ///    Spec 2.0 data streams (ADR-074); the core creates the data streams
 ///    themselves, so no data-stream admin action is granted.
+/// 2b. **The same on the normalized data streams** (registry spec §16.3):
+///    `logs-<package>.<stream>-default` / `ocsf-…-default` and their `.ds-`
+///    backing indices, by one static regex
+///    (`velox_integrations::normalization::GRANT_PATTERN`) that leaves Data
+///    Prepper's `logs-otel-v1-*` and the OCSF integration's `ocsf-1.1.0-*` out.
 /// 3. **Nothing else.** No `indices_all`, no `*`, no cluster permission beyond
 ///    bulk. The DaemonSet path's pre-rename indices (`nginx-logs`, …) are
 ///    outside the pattern on purpose: they are history, written by an admin
 ///    login that no collector holds any more.
 pub(crate) fn role_body() -> serde_json::Value {
     serde_json::json!({
-        "description": "VeloxSearch: read and write on the veloxagent-* artifacts",
+        "description": "VeloxSearch: read and write on the veloxagent-* artifacts and the normalized data streams",
         "cluster_permissions": ["indices:data/write/bulk"],
         "index_permissions": [{
             // The artifacts, and the backing indices of the Spec 2.0 data
@@ -115,7 +120,8 @@ pub(crate) fn role_body() -> serde_json::Value {
             // is authorised against its `.ds-…` backing index.
             "index_patterns": [
                 velox_integrations::AGENT_GRANT_PATTERN,
-                velox_integrations::spec2::BACKING_INDEX_PATTERN
+                velox_integrations::spec2::BACKING_INDEX_PATTERN,
+                velox_integrations::normalization::GRANT_PATTERN
             ],
             "allowed_actions": ["read", "write", "create_index"]
         }],
@@ -356,8 +362,9 @@ mod tests {
             .all(|p| p.as_str() == Some("indices:data/write/bulk")));
     }
 
-    /// The grant is the prefix and only the prefix. Notably absent: the
-    /// DaemonSet path's pre-rename names, which no collector writes any more.
+    /// The grant is the prefix plus the normalized data streams, and nothing
+    /// else. Notably absent: the DaemonSet path's pre-rename names, which no
+    /// collector writes any more.
     #[test]
     fn the_role_reaches_veloxagent_and_nothing_else() {
         let b = role_body();
@@ -367,8 +374,53 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(pats, vec!["veloxagent-*", ".ds-veloxagent-*"]);
+        assert_eq!(
+            pats,
+            vec![
+                "veloxagent-*",
+                ".ds-veloxagent-*",
+                velox_integrations::normalization::GRANT_PATTERN
+            ]
+        );
         assert_eq!(b["index_permissions"].as_array().unwrap().len(), 1);
+    }
+
+    /// The normalized-stream regex, matched whole as OpenSearch security
+    /// does: our data streams and their backing indices, never a third
+    /// party's index that shares the `logs-` / `ocsf-` prefix.
+    #[test]
+    fn the_normalized_grant_reaches_our_data_streams_only() {
+        let p = velox_integrations::normalization::GRANT_PATTERN;
+        let inner = p
+            .strip_prefix('/')
+            .and_then(|p| p.strip_suffix('/'))
+            .unwrap();
+        let re = regex::Regex::new(&format!("^(?:{inner})$")).unwrap();
+        for ok in [
+            "logs-nginx.access-default",
+            ".ds-logs-nginx.access-default-000001",
+            "ocsf-ssh.auth-default",
+            ".ds-ocsf-ssh.auth-default-000012",
+            "logs-custom_logs.log-default",
+        ] {
+            assert!(re.is_match(ok), "{ok}");
+        }
+        for no in [
+            "logs-otel-v1-000001",
+            "logs-otel-v1",
+            ".ds-logs-otel-v1-000001",
+            "otel-v1-apm-span-000001",
+            "ocsf-1.1.0-3002-authentication",
+            "ocsf-1.1.0-3002-authentication-default",
+            "ss4o_logs-nginx-default",
+            "logs-nginx.access-prod",
+            "logs-nginx.access",
+            "metrics-otel-v1-000001",
+            ".opendistro_security",
+            "logs-nginx.access-default-x",
+        ] {
+            assert!(!re.is_match(no), "{no}");
+        }
     }
 
     #[test]

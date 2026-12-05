@@ -9,6 +9,24 @@ are called out explicitly.
 ## [Unreleased]
 
 ### Added
+- **Event normalization for Velox Mesh packages (OpenTelemetry + OCSF).** A
+  Spec 2.0 stream may declare `schema: {family: otel|ocsf, ocsf_classes}`
+  (registry spec §16). A normalized stream writes to
+  `logs-<package>.<stream>-default` (OTel log model, semconv 1.45.0, the shape
+  of Data Prepper's `logs-otel-v1`) or `ocsf-<package>.<stream>-default`
+  (OCSF 1.10.0), through a per-version pipeline (`logs-nginx.access-1.0.0`)
+  named in the agent's output. Index templates compose a shared base
+  (`velox-otel-logs@base`, one `velox-ocsf-<class>@base` per class) and run a
+  family final pipeline (`index.final_pipeline`); OCSF templates carry the
+  cross-family correlation aliases (`host.name`, `user.name`,
+  `client.address`, `process.pid`). The base and the OCSF vocabulary are
+  vendored into the binary (`.github/scripts/vendor-normalization.sh`), like
+  the plugin catalogue: the registry does not sign them. The agent exports
+  `VELOX_HOST_NAME` and `VELOX_OS_TYPE`, which the compiler stamps on every
+  normalized record, and the collector account gains one static regex grant
+  for the normalized data streams — Data Prepper's `logs-otel-v1-*` and the
+  OpenSearch OCSF integration's `ocsf-1.1.0-*` stay out of reach. Streams
+  without `schema:` keep the `veloxagent-` names.
 - **OpenSSF Scorecard.** A weekly `Scorecard` workflow publishes the
   supply-chain checks (signed releases, token permissions, branch protection,
   pinned dependencies) to the public API, with a badge in the README and the

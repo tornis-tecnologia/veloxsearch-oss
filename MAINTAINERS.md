@@ -9,6 +9,7 @@ this file mirrors it for people reading the repository from outside.
 | Maintainer | GitHub | Affiliation | Area |
 | --- | --- | --- | --- |
 | Project lead | [@tornis](https://github.com/tornis) | Tornis Desenvolvimento / VettorData | Direction, releases, signing keys |
+| Maintainer | [@r-costa-tornis](https://github.com/r-costa-tornis) | Tornis Desenvolvimento | Engineering: integrations, CI, supply chain |
 
 ## Emeritus
 

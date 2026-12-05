@@ -299,6 +299,20 @@ fn hostname() -> String {
     )
 }
 
+/// `os.type` as the OpenTelemetry semantic conventions spell it: Rust says
+/// `macos` where semconv says `darwin`, and `illumos` is reported as `solaris`.
+fn os_type() -> &'static str {
+    semconv_os_type(std::env::consts::OS)
+}
+
+fn semconv_os_type(rust_os: &'static str) -> &'static str {
+    match rust_os {
+        "macos" => "darwin",
+        "illumos" => "solaris",
+        other => other,
+    }
+}
+
 fn pick_hostname(over: Option<String>, file: Option<String>, env: Option<String>) -> String {
     [over, file, env]
         .into_iter()
@@ -328,9 +342,9 @@ struct Engine {
 }
 
 impl Engine {
-    /// The engine's environment: the data-path login, the state directory
-    /// and the integration secrets. Applied to the dry-run as well as to the
-    /// engine, so validation expands `${...}` the way the run will.
+    /// The engine's environment: the data-path login, the state directory,
+    /// the host identity and the integration secrets. Applied to the dry-run as
+    /// well as to the engine, so validation expands `${...}` the way the run will.
     ///
     /// Anything of ours not offered now is removed rather than left
     /// inherited: a value from the agent's own environment would silently
@@ -347,6 +361,12 @@ impl Engine {
             }
         }
         cmd.env(velox_policy::compile2::STATE_DIR_ENV, &self.state);
+        // Where a normalized record comes from (registry spec §16.4): the
+        // compiled config stamps these into `resource.attributes.host.name` /
+        // `os.type` (otel) or `device.hostname` (ocsf). The same host name the
+        // Mesh shows, so a record and its agent's fleet row agree.
+        cmd.env(velox_policy::compile2::HOST_NAME_ENV, hostname())
+            .env(velox_policy::compile2::OS_TYPE_ENV, os_type());
         let ours: std::collections::BTreeMap<String, &String> = self
             .secrets
             .iter()
@@ -1031,6 +1051,14 @@ mod tests {
         );
         #[cfg(unix)]
         assert_eq!(state_dir(None), PathBuf::from("/opt/velox-agent/state"));
+    }
+
+    #[test]
+    fn os_type_speaks_semconv() {
+        assert_eq!(semconv_os_type("linux"), "linux");
+        assert_eq!(semconv_os_type("windows"), "windows");
+        assert_eq!(semconv_os_type("macos"), "darwin");
+        assert_eq!(semconv_os_type("freebsd"), "freebsd");
     }
 
     /// The container's host name beats the container id in /etc/hostname.

@@ -963,8 +963,9 @@ pub async fn save_policy(
     // The collector account, before the policy that needs it exists: an agent
     // picks up a new revision on its next check-in, and a flush the account
     // cannot make is a 403 an operator reads as a bad password. `ensure` is
-    // idempotent and grants `veloxagent-*` — every name this compiler emits
-    // carries the prefix (ADR-071), so a new integration needs no new grant.
+    // idempotent and grants `veloxagent-*` plus the normalized data streams
+    // (`logs-`/`ocsf-<dataset>-default`, one static regex) — every name this
+    // compiler emits is one of the two, so a new integration needs no new grant.
     let (os_user, os_password) = crate::os_agent_user::ensure(dep).await.with_context(|| {
         format!(
             "preparing the collector account on {} for policy {}",

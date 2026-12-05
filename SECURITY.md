@@ -36,6 +36,49 @@ older releases are not backported.
 | 0.9.x | ✅ |
 | < 0.9 | ❌ |
 
+## Verifying release assets
+
+Every asset of a release is signed and attested by the workflow that built it,
+keyless — the same model as the image signature: there is no key to trust, the
+check is *which workflow, in which repository* the certificate names. Releases
+published after #232 ship:
+
+- `<asset>.sigstore.json` — a [cosign](https://github.com/sigstore/cosign)
+  Sigstore bundle for each of `install.yaml`, `upgrade.yaml`,
+  `velox-linux-amd64`, `install.sh` and `longhorn.yaml` (core releases), and
+  for the agent tarballs and `install.sh` (`velox-agent-v*` releases)
+- `provenance.intoto.jsonl` — the SLSA build-provenance bundle covering those
+  assets and the SBOM; the same attestations are queryable in the repository's
+  attestations API
+- `velox-spdx.json` — the SPDX SBOM of the release image
+- `SHA256SUMS` — checksums of the five core artifacts
+
+Earlier releases carry `SHA256SUMS` only (agent releases before the rename
+named their bundles `<asset>.bundle`). To verify a downloaded asset against
+its bundle:
+
+```bash
+cosign verify-blob --bundle install.yaml.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/tornis-tecnologia/veloxsearch-oss/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  install.yaml
+```
+
+A bundle carries the signature, the signing certificate and its Rekor
+transparency-log entry, so `verify-blob` takes no `--signature` or `--key`;
+the two `--certificate-*` flags are the actual check. For provenance — which
+workflow built the artifact, from which commit and build inputs:
+
+```bash
+gh attestation verify install.yaml --repo tornis-tecnologia/veloxsearch-oss
+```
+
+The installers verify what they download themselves (`install.sh` in §0 checks
+`SHA256SUMS` and the image signature; the agent's `install.sh` checks
+`SHA256SUMS` and the bundle when `cosign` is installed). The commands above
+are for verifying by hand. Image verification is
+[docs/INSTALL.md §5b](docs/INSTALL.md#5b-which-manifest-url-to-use-and-verifying-what-you-pulled).
+
 ## Threat model
 
 Knowing what the design already guarantees will tell you whether what you found

@@ -4,7 +4,8 @@
 #                   minified assets under assets/ + favicon.ico, see issue #31)
 # Base is trixie-slim to match the glibc the binary is built against (Debian 13).
 # See deploy/build-image.sh for the staging + build flow.
-FROM debian:trixie-slim
+# The digest is pinned (#231) and updated by Dependabot (docker ecosystem, monthly).
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # `upgrade` is NOT optional (#118). Without it every package the base image
 # shipped stays frozen at the BASE IMAGE's build date, however often we rebuild

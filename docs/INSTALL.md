@@ -1,5 +1,7 @@
 # Installing VeloxSearch — minikube · k0s · k3s · vanilla k8s
 
+*[Leia em português](INSTALL.pt-BR.md)*
+
 This is the **canonical install guide.** There are two routes, and the only
 question that picks one is whether you already have Kubernetes:
 
@@ -540,6 +542,26 @@ cosign verify docker.io/tornistecnologia/veloxsearch-oss:0.10.2 \
 A signature that verifies proves the image came out of this repository's release
 workflow. It does **not** prove the image is free of bugs — provenance is not
 quality.
+
+### Verifying the release assets
+
+The image is not the only signed thing in a release. From the releases that
+carry them (#232), every asset — `install.yaml`, `upgrade.yaml`,
+`velox-linux-amd64`, `install.sh`, `longhorn.yaml` — ships with a
+`<asset>.sigstore.json` bundle (keyless cosign, the same identity model as the
+image above), and the release also carries `provenance.intoto.jsonl` (build
+provenance for those assets and the image's SPDX SBOM, `velox-spdx.json`). The
+exact commands and the full list live in
+[SECURITY.md, "Verifying release assets"](../SECURITY.md#verifying-release-assets);
+in short:
+
+```bash
+cosign verify-blob --bundle install.yaml.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/tornis-tecnologia/veloxsearch-oss/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  install.yaml
+gh attestation verify install.yaml --repo tornis-tecnologia/veloxsearch-oss
+```
 
 Integration packages are signed separately, with an ed25519 key whose public
 half is compiled into the binary; that check is not optional and not yours to

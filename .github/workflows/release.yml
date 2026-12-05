@@ -29,7 +29,7 @@ jobs:
       release: ${{ steps.check.outputs.release }}
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2   # this commit and its parent — enough to diff the version
       - id: check
@@ -78,17 +78,17 @@ jobs:
         ports:
           - 5432:5432
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # The same gates ci.yml runs, re-run on the exact commit being released.
       # `main` being green earlier is not the same claim as this tree being green.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: tornis-tecnologia/veloxsearch-registry
           path: .registry
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: ./.github/scripts/check-headers.sh
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -112,17 +112,17 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 20
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -143,7 +143,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "pushed $IMAGE:${{ needs.gate.outputs.version }}@$digest"
 
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       # Keyless: no key exists to leak or rotate. The signature binds the image
       # to the workflow identity that built it, recorded in Rekor. The verify
@@ -167,11 +167,13 @@ jobs:
     if: needs.gate.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # tags and releases only; this job touches no branch
+      contents: write       # tags and releases only; this job touches no branch
+      id-token: write       # keyless cosign for the assets, like the publish job
+      attestations: write   # the provenance attestations pushed for them
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # The artifact users apply: the same manifest, with the tag swapped for
       # the digest that was actually published. Immutable by construction.
@@ -202,6 +204,57 @@ jobs:
           sha256sum install.yaml upgrade.yaml velox-linux-amd64 \
             install.sh longhorn.yaml > SHA256SUMS
 
+      # The SBOM of what actually ships: generated from the digest the publish
+      # job pushed, so it describes exactly what install.yaml pins — not a
+      # local rebuild that could drift (#232). Attached as a release asset
+      # (and attested below); the workflow-artifact upload paths are off.
+      - name: Generate the release image SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          image: docker.io/tornistecnologia/veloxsearch-oss@${{ needs.publish.outputs.digest }}
+          format: spdx-json
+          output-file: velox-spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      # Keyless blob signatures, one Sigstore bundle per asset. The suffix is
+      # the point: OpenSSF Scorecard's Signed-Releases check recognizes
+      # .sigstore.json (its probe matches .asc/.minisig/.sig/.sign/.sigstore/
+      # .sigstore.json — SHA256SUMS alone scored 0). The five real artifacts
+      # are signed; SHA256SUMS itself is not (a checksum file adds nothing a
+      # signature has not already proved), and the SBOM is covered by the
+      # attestation below. Verify commands: SECURITY.md, "Verifying release
+      # assets" (#232).
+      - name: Sign the release assets
+        run: |
+          set -euo pipefail
+          for f in install.yaml upgrade.yaml velox-linux-amd64 install.sh longhorn.yaml; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
+          done
+
+      # SLSA build provenance: one attestation with every asset (and the SBOM)
+      # as subjects. It lands in the repository's attestations API — what
+      # `gh attestation verify` reads — and the bundle is attached to the
+      # release as .intoto.jsonl, the asset shape Scorecard's provenance
+      # probe matches, worth the full per-release score on its own (#232).
+      - name: Attest build provenance for the release assets
+        id: provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            install.yaml
+            upgrade.yaml
+            velox-linux-amd64
+            install.sh
+            longhorn.yaml
+            velox-spdx.json
+      # The action writes its bundle to a temp path; give it the release-local
+      # name the files: list below (and the Scorecard probe) expects.
+      - name: Name the provenance bundle for the release
+        run: cp "${{ steps.provenance.outputs.bundle-path }}" provenance.intoto.jsonl
+
       - name: Extract the changelog section
         id: notes
         run: |
@@ -214,6 +267,11 @@ jobs:
             f {print}
           ' CHANGELOG.md > NOTES.md
           [ -s NOTES.md ] || echo "See CHANGELOG.md." > NOTES.md
+          # Every release's notes end with how to verify what it just shipped
+          # — the bundles and attestations this job attaches (#232). There is
+          # no release-notes template in .github/, so the pointer is stamped
+          # here, on the extracted section.
+          printf '\n---\n\n**Verify what you downloaded:** [SECURITY.md — Verifying release assets](https://github.com/tornis-tecnologia/veloxsearch-oss/blob/develop/SECURITY.md#verifying-release-assets)\n' >> NOTES.md
 
       # The first line of the notes answers "is `kubectl set image` enough?":
       # deploy/manifest-changes.sh compares the previous release's install.yaml
@@ -264,7 +322,7 @@ jobs:
       # v0.10.0 landed on develop's head instead of the released main commit.
       # The tag ruleset forbids moving a v* tag afterwards, so it must be right
       # the first time.
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: v${{ needs.gate.outputs.version }}
           target_commitish: ${{ github.sha }}
@@ -272,8 +330,15 @@ jobs:
           body_path: NOTES.md
           files: |
             install.yaml
+            install.yaml.sigstore.json
             upgrade.yaml
+            upgrade.yaml.sigstore.json
             velox-linux-amd64
+            velox-linux-amd64.sigstore.json
             install.sh
+            install.sh.sigstore.json
             longhorn.yaml
+            longhorn.yaml.sigstore.json
+            velox-spdx.json
+            provenance.intoto.jsonl
             SHA256SUMS

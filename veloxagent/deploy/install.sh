@@ -280,8 +280,8 @@ else
   (cd "$TMP" && grep " ${asset}\$" SHA256SUMS | sha256sum -c --quiet -) \
     || die "checksum mismatch for ${asset}: refusing to install"
   if have cosign; then
-    fetch "${base}/${asset}.bundle" "$TMP/${asset}.bundle"
-    cosign verify-blob --bundle "$TMP/${asset}.bundle" \
+    fetch "${base}/${asset}.sigstore.json" "$TMP/${asset}.sigstore.json"
+    cosign verify-blob --bundle "$TMP/${asset}.sigstore.json" \
       --certificate-identity-regexp "^https://github.com/${REPO}/\.github/workflows/agent-release\.yml@" \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       "$TMP/${asset}" >/dev/null 2>&1 || die "cosign signature does not verify for ${asset}: refusing to install"

@@ -33,6 +33,12 @@ pub mod spec2;
 /// The vendored plugin catalogue `spec2::builtin_catalog` reads (generated).
 #[rustfmt::skip]
 pub mod spec2_catalog;
+/// Event normalization (registry spec §16): OTel / OCSF families, names, the
+/// vendored base and the OCSF correlation aliases.
+pub mod normalization;
+/// The vendored normalization base `normalization` reads (generated).
+#[rustfmt::skip]
+pub mod spec2_base;
 
 /// The closed, engine-owned interpolation variable set (`docs/integrations/
 /// interpolation.md`, ADR-039). Exactly these eight names may appear as

@@ -482,10 +482,15 @@ pub async fn install_backend_v2(
     let mut saved_objects = Vec::new();
     for o in &backend.objects {
         let path = match &o.kind {
-            Kind::ComponentTemplate | Kind::ComponentTemplateIfAbsent => {
+            // The shared normalization base (vendored, registry spec §16.7)
+            // is always written: it belongs to the core release, not to any
+            // package or operator, and every normalized package composes it.
+            Kind::BaseComponentTemplate
+            | Kind::ComponentTemplate
+            | Kind::ComponentTemplateIfAbsent => {
                 format!("{base}/_component_template/{}", o.id)
             }
-            Kind::IngestPipeline | Kind::IngestPipelineIfAbsent => {
+            Kind::BaseIngestPipeline | Kind::IngestPipeline | Kind::IngestPipelineIfAbsent => {
                 format!("{base}/_ingest/pipeline/{}", o.id)
             }
             Kind::IsmPolicy => format!("{base}/_plugins/_ism/policies/{}", o.id),
@@ -547,9 +552,11 @@ pub async fn install_backend_v2(
             anyhow::bail!("writing {}: {status} {body}", what(&o.kind, &o.id));
         }
         // After its template exists, the data stream itself — created now so
-        // the first bulk from an agent never needs to create it.
-        if o.kind == Kind::IndexTemplate {
-            let ds = format!("{base}/_data_stream/{}", o.id);
+        // the first bulk from an agent never needs to create it. A normalized
+        // stream's data stream is not its template's name (`logs-x.y-default`
+        // under template `logs-x.y`), so the backend names it.
+        if let (Kind::IndexTemplate, Some(name)) = (&o.kind, &o.data_stream) {
+            let ds = format!("{base}/_data_stream/{name}");
             let exists = c
                 .get(&ds)
                 .basic_auth(&u, Some(&p))
@@ -562,13 +569,13 @@ pub async fn install_backend_v2(
                     .basic_auth(&u, Some(&p))
                     .send()
                     .await
-                    .with_context(|| format!("creating data stream {}", o.id))?;
+                    .with_context(|| format!("creating data stream {name}"))?;
                 if !res.status().is_success() {
                     let status = res.status();
                     let body = res.text().await.unwrap_or_default();
                     // A race with another save is the only benign failure.
                     if !body.contains("already_exists") {
-                        anyhow::bail!("creating data stream {}: {status} {body}", o.id);
+                        anyhow::bail!("creating data stream {name}: {status} {body}");
                     }
                 }
             }
@@ -696,7 +703,11 @@ pub async fn teardown_backend_v2(
             Kind::SavedObject(ty) => c
                 .delete(format!("{dash}/api/saved_objects/{ty}/{}", o.id))
                 .header("osd-xsrf", "true"),
-            Kind::ComponentTemplate
+            // The base is shared by every normalized package: never removed
+            // with one of them.
+            Kind::BaseComponentTemplate
+            | Kind::BaseIngestPipeline
+            | Kind::ComponentTemplate
             | Kind::ComponentTemplateIfAbsent
             | Kind::IngestPipelineIfAbsent
             | Kind::IndexTemplate => continue,

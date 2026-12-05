@@ -8,7 +8,8 @@
 # matches the glibc the binary is built against on Debian 13. A static musl
 # build (`build-image.sh --target x86_64-unknown-linux-musl`) runs here too;
 # the base is chosen for the glibc case, not required by the musl one.
-FROM debian:trixie-slim
+# The digest is pinned (#231) and updated by Dependabot (docker ecosystem, monthly).
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # `upgrade` is NOT optional — see the core's Dockerfile (#118): without it the
 # base image's packages stay frozen at its build date however often we rebuild.

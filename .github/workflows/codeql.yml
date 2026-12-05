@@ -1,0 +1,75 @@
+name: CodeQL
+
+# Static analysis with CodeQL — the SAST lane the Scorecard report was
+# missing (issue #233): one matrix job per language on every pull request
+# and develop push. Every `uses:` is pinned to a commit SHA with the moving
+# ref in a comment, the shape the Scorecard pinned-Dependencies check reads;
+# updating one is a conscious bump, not silent drift.
+
+on:
+  push:
+    # main is the default branch (front page) since 2026-12-02: the SAST
+# history the Scorecard reads lives there, so analyze it too.
+    branches: [develop, main]
+  pull_request:
+  workflow_dispatch:
+
+# Same reason as ci.yml: the older run of a superseded head is never the
+# result anyone acts on, and the runners are shared.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      # upload the SARIF to code scanning
+      security-events: write
+      contents: read
+    strategy:
+      # One lane failing (a cold first rust build, say) must not take the
+      # other lanes' results down with it.
+      fail-fast: false
+      matrix:
+        include:
+          # "actions" is a real CodeQL language (public preview since CodeQL
+          # CLI 2.20.4, Feb 2025 — no experimental flag needed): it statically
+          # extracts .github/workflows/*.yml and action.yml files. No build,
+          # no configuration.
+          - language: actions
+            build-mode: none
+          # The SPA is JavaScript (JSX) under frontend/; extraction is static,
+          # so there is no npm install step — node_modules are excluded from
+          # analysis anyway. `paths` scopes the lane to the only tree with
+          # first-party JS, keeping the extractor out of the repo's YAML.
+          - language: javascript-typescript
+            build-mode: none
+            config: |
+              paths:
+                - frontend
+          # CodeQL 2.27.6 accepts only build-mode: none for Rust ("Rust does
+          # not support the manual build mode"): extraction is static, the
+          # compiler is never consulted, and no build runs between init and
+          # analyze. Shallower than a traced build — revisit if CodeQL grows
+          # a manual/autobuild mode for Rust.
+          - language: rust
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          config: ${{ matrix.config }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:${{ matrix.language }}"

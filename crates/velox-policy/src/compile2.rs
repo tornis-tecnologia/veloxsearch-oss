@@ -42,6 +42,7 @@ use velox_integrations::spec2::{
 };
 
 use crate::OsAddress;
+use velox_integrations::normalization::{Family, HOST_NAME_REF, OS_TYPE_REF};
 
 /// What the OTLP credential references compile to (guide §9.1); the agent
 /// exports the same two names from the credential the Mesh hands it.
@@ -53,6 +54,10 @@ pub const OTLP_PASSWORD_ENV: &str = "VELOX_OTLP_PASSWORD";
 /// The environment variable the agent exports for `{state_dir}` (ADR-074
 /// decision 7) — the bare name of [`spec2::STATE_DIR_REF`].
 pub const STATE_DIR_ENV: &str = "VELOX_STATE_DIR";
+/// The host identity a normalized stream's records carry (registry spec
+/// §16.4): the compiler emits `${VELOX_HOST_NAME}` / `${VELOX_OS_TYPE}` and
+/// the agent exports both, like the state directory.
+pub use velox_integrations::normalization::{HOST_NAME_ENV, OS_TYPE_ENV};
 
 /// The environment variable a secret id is exported as on the agent —
 /// `VELOX_SECRET_<ID>`, the name the compiled `${...}` reference expands.
@@ -319,6 +324,7 @@ fn compile_stream(
     let where_ = format!("{}/{}", pkg.manifest.id, stream.id);
     let tag = pkg.stream_tag(stream);
     let artifact = pkg.artifact_name(stream);
+    let names = pkg.names(stream);
     let refs = spec2::Context {
         stream_tag: tag.clone(),
         artifact: artifact.clone(),
@@ -549,12 +555,24 @@ fn compile_stream(
         }
     }
 
-    // Identity metadata closes the chain.
-    let meta = [
-        ("velox.integration", pkg.manifest.id.as_str()),
-        ("velox.stream", stream.id.as_str()),
-        ("velox.package_version", pkg.manifest.version.as_str()),
-    ];
+    // Identity metadata closes the chain. A normalized stream (registry spec
+    // §16.4) carries only where the record comes from — the agent's host, in
+    // the family's own field — through references the agent exports; which
+    // package normalized it is stamped by the package's ingest pipeline
+    // (`instrumentationScope` / `metadata.product`), not here, so the record
+    // holds no `velox.*` key outside the vocabulary (R28).
+    let meta: Vec<(&str, &str)> = match names.as_ref().map(|n| n.family) {
+        Some(Family::Otel) => vec![
+            ("resource.attributes.host.name", HOST_NAME_REF),
+            ("resource.attributes.os.type", OS_TYPE_REF),
+        ],
+        Some(Family::Ocsf) => vec![("device.hostname", HOST_NAME_REF)],
+        None => vec![
+            ("velox.integration", pkg.manifest.id.as_str()),
+            ("velox.stream", stream.id.as_str()),
+            ("velox.package_version", pkg.manifest.version.as_str()),
+        ],
+    };
     if stream.event_type == EventType::Metrics {
         let mut m = Mapping::new();
         m.insert("name".into(), Value::from("labels"));
@@ -617,6 +635,12 @@ fn compile_stream(
             o.insert("write_operation".into(), Value::from("create"));
             o.insert("suppress_type_name".into(), Value::from("on"));
             o.insert("trace_error".into(), Value::from("on"));
+            if let Some(n) = &names {
+                // This policy's package version's pipeline (decision 19):
+                // every version of a dataset writes to the one data stream,
+                // and the template's default pipeline is the newest's.
+                o.insert("pipeline".into(), Value::from(n.pipeline.as_str()));
+            }
             if let Some(p) = &addr.path {
                 o.insert("path".into(), Value::from(p.as_str()));
             }
@@ -1188,9 +1212,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ours.streams.len(), 1);
+        // nginx/access is normalized (otel): its data stream, this
+        // version's pipeline, and the agent-side host identity.
         assert_eq!(
             ours.streams[0].artifact.as_deref(),
-            Some("veloxagent-access.nginx-v1")
+            Some("logs-nginx.access-default")
+        );
+        let os_out = &ours.document["pipeline"]["outputs"][0];
+        assert_eq!(os_out["index"], Value::from("logs-nginx.access-default"));
+        assert_eq!(os_out["pipeline"], Value::from("logs-nginx.access-1.0.0"));
+        let stamped: Vec<&str> = ours.document["pipeline"]["inputs"][0]["processors"]["logs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter(|p| p["name"] == "content_modifier")
+            .filter_map(|p| p["key"].as_str())
+            .collect();
+        assert_eq!(
+            stamped,
+            [
+                "resource.attributes.host.name",
+                "resource.attributes.os.type"
+            ]
         );
         let input = &ours.document["pipeline"]["inputs"][0];
         assert_eq!(

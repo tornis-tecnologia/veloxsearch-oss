@@ -83,6 +83,7 @@ params:
     pt: Chave onde o endereço do remetente é adicionado a cada registro.
 - key: workers
   type: integer
+  since: 5.1.0
   default: 1
   advanced: true
   description:
