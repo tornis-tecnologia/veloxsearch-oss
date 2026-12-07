@@ -280,10 +280,19 @@ pub async fn enrol(mesh: &str, token: &str, insecure: bool) -> Result<Identity, 
 /// The HTTP client every Mesh request goes through. WebPKI roots only
 /// (reqwest's `rustls-tls-webpki-roots-no-provider`), so `insecure` is the one
 /// way past a certificate no public CA signed — chosen at enrol, never implied.
+///
+/// Redirects are never followed (#271). A redirect turns the check-in's POST
+/// into a GET on whatever the Location names — an ingress's login page, a
+/// default backend — whose answer is then read as OpAMP and logged as an
+/// "unreadable answer" with no status, every round. Not following it makes
+/// the 3xx itself the answer, which [`describe_refusal`] reports with its
+/// Location, and keeps the bearer credential off any host the Mesh URL did
+/// not name.
 fn client(insecure: bool) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .danger_accept_invalid_certs(insecure)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())
 }
@@ -625,6 +634,18 @@ fn diagnostics(raw: &str) -> String {
     tail[start..].join("\n")
 }
 
+/// A non-success answer as the operator needs to read it: the status, and for
+/// a redirect where it points — usually the sign that the Mesh URL names an
+/// ingress or proxy rather than the Mesh (#271).
+fn describe_refusal(status: reqwest::StatusCode, location: Option<&str>) -> String {
+    match location {
+        Some(to) if status.is_redirection() => format!(
+            "the Mesh answered {status}, redirecting to {to} — the Mesh URL must name the Mesh itself, not a page in front of it"
+        ),
+        _ => format!("the Mesh answered {status}"),
+    }
+}
+
 /// Check in forever. Returns only on an unrecoverable local problem; a Mesh
 /// that is down is a transient the loop rides out, because a host must keep
 /// collecting while the controller is being upgraded.
@@ -765,6 +786,13 @@ pub async fn run() -> Result<(), String> {
             .await
         {
             Ok(res) if res.status().is_success() => {
+                let code = res.status();
+                let kind = res
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("no content type")
+                    .to_string();
                 match res.json::<velox_opamp::ServerToAgent>().await {
                     Ok(s2a) => {
                         // Credentials first: a configuration applied in this
@@ -869,10 +897,18 @@ pub async fn run() -> Result<(), String> {
                             }
                         }
                     }
-                    Err(e) => eprintln!("velox-agent: unreadable answer: {e}"),
+                    Err(e) => {
+                        eprintln!("velox-agent: unreadable answer ({code}, {kind}): {e}")
+                    }
                 }
             }
-            Ok(res) => eprintln!("velox-agent: the Mesh answered {}", res.status()),
+            Ok(res) => {
+                let location = res
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok());
+                eprintln!("velox-agent: {}", describe_refusal(res.status(), location));
+            }
             Err(e) => eprintln!("velox-agent: check-in failed: {e}"),
         }
 
@@ -985,6 +1021,17 @@ mod tests {
     }
 
     /// Output with no level tags at all still has to say something.
+    #[test]
+    fn a_redirect_names_its_location() {
+        let got = describe_refusal(reqwest::StatusCode::SEE_OTHER, Some("https://x/login"));
+        assert!(
+            got.contains("303") && got.contains("https://x/login"),
+            "{got}"
+        );
+        let got = describe_refusal(reqwest::StatusCode::FORBIDDEN, None);
+        assert_eq!(got, "the Mesh answered 403 Forbidden");
+    }
+
     #[test]
     fn untagged_output_falls_back_to_the_tail() {
         let out = diagnostics("one\ntwo\nthree\n");

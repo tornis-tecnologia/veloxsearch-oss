@@ -38,7 +38,7 @@ FB_KEY_URL=https://packages.fluentbit.io/fluentbit.key
 FB_DOCS=https://docs.fluentbit.io/manual/installation/downloads
 
 MESH="" TOKEN="" INSECURE=0 VERSION="" BINARY=""
-AS_ROOT=0 PRIV_PORTS=0 SKIP_FB=0 SKIP_SYSTEMD=0 REPLACE=0 REENROLL=0
+AS_ROOT=0 PRIV_PORTS=0 DOCKER=0 SKIP_FB=0 SKIP_SYSTEMD=0 REPLACE=0 REENROLL=0
 UNINSTALL=0 PURGE=0
 
 usage() {
@@ -54,6 +54,9 @@ Install or upgrade:
   --binary PATH              install this velox-agent binary, no download
   --run-as-root              run the service as root (Filebeat's model)
   --allow-privileged-ports   let inputs bind ports < 1024 (syslog on 514)
+  --docker                   let inputs read the Docker engine (docker-events):
+                             adds the service user to group docker, which is
+                             root-equivalent on this host
   --skip-fluent-bit          do not install Fluent Bit (already managed)
   --replace                  stop an agent started by hand (an earlier
                              install) and move its identity here
@@ -84,6 +87,7 @@ while [ $# -gt 0 ]; do
     --binary) BINARY="${2:?--binary needs a path}"; shift 2 ;;
     --run-as-root) AS_ROOT=1; shift ;;
     --allow-privileged-ports) PRIV_PORTS=1; shift ;;
+    --docker) DOCKER=1; shift ;;
     --skip-fluent-bit) SKIP_FB=1; shift ;;
     --skip-systemd) SKIP_SYSTEMD=1; shift ;;
     --replace) REPLACE=1; shift ;;
@@ -321,6 +325,22 @@ else
   for g in adm systemd-journal; do
     if getent group "$g" >/dev/null; then usermod -aG "$g" "$SVC"; fi
   done
+  # The Docker socket is the one input the capability cannot open: connecting
+  # to a unix socket needs write permission, and DAC_READ_SEARCH grants read
+  # only. Membership of `docker` is root on this host by another name, so it
+  # is never implied — only --docker grants it (#267). Without it a policy
+  # with docker-events is refused by the agent, and the previous
+  # configuration keeps collecting.
+  if [ "$DOCKER" -eq 1 ]; then
+    if getent group docker >/dev/null; then
+      usermod -aG docker "$SVC"
+      say "$SVC may read the Docker engine (group docker: root-equivalent on this host)"
+    else
+      warn "--docker: no group docker on this host (is Docker installed?) — nothing granted"
+    fi
+  elif getent group docker >/dev/null && ! id -nG "$SVC" | tr ' ' '\n' | grep -qx docker; then
+    say "Docker is installed: a policy with docker-events needs --docker (grants group docker)"
+  fi
 fi
 
 install -d -m 0755 -o root -g root "$ROOT" "$ROOT/bin" "$ROOT/etc"
@@ -360,9 +380,22 @@ legacy_dirs() {
   echo /var/lib/velox-agent
 }
 
+# The Mesh an identity belongs to, without a trailing slash (the agent
+# stores it trimmed; an operator may type it either way).
+identity_mesh() {
+  sed -n 's/.*"mesh"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -1 | sed 's#/*$##'
+}
+
 if [ ! -f "$ROOT/state/identity.json" ]; then
   while read -r old; do
     if [ -z "$old" ] || [ ! -f "$old/identity.json" ]; then continue; fi
+    # #266: a token for another Mesh says the operator is enrolling this host
+    # THERE. Adopting an old identity would make the token unused and leave
+    # the host reporting to a Mesh the operator moved away from.
+    if [ -n "$TOKEN" ] && [ "$(identity_mesh "$old/identity.json")" != "${MESH%/}" ]; then
+      warn "an identity in $old belongs to $(identity_mesh "$old/identity.json"), not ${MESH%/}: left there, the token enrols this host"
+      continue
+    fi
     pids="$(running_by_hand)"
     if [ -n "$pids" ] && [ "$REPLACE" -eq 0 ]; then
       warn "an identity is in $old and a velox-agent is running by hand (pid ${pids//$'\n'/ })"
@@ -450,8 +483,14 @@ as_service_user() {
 
 # ------------------------------------------------------------------ enrol
 if [ -n "$TOKEN" ]; then
-  if [ -f "$ROOT/state/identity.json" ] && [ "$REENROLL" -eq 0 ]; then
-    warn "already enrolled (${ROOT}/state/identity.json): token not used — --reenroll enrols again"
+  enrolled_with=""
+  [ -f "$ROOT/state/identity.json" ] && enrolled_with="$(identity_mesh "$ROOT/state/identity.json")"
+  if [ -n "$enrolled_with" ] && [ "$REENROLL" -eq 0 ] && [ "$enrolled_with" != "${MESH%/}" ]; then
+    # #266: exiting 0 here printed a success the operator never got — the
+    # host kept reporting to the old Mesh and the new one never saw it.
+    die "this host is enrolled with $enrolled_with, and the token is for ${MESH%/}: re-run with --reenroll to move it (the old Mesh keeps a stale agent)"
+  elif [ -f "$ROOT/state/identity.json" ] && [ "$REENROLL" -eq 0 ]; then
+    warn "already enrolled with ${enrolled_with:-this Mesh} (${ROOT}/state/identity.json): token not used — --reenroll enrols again"
   else
     previous=""
     if [ -f "$ROOT/state/identity.json" ]; then

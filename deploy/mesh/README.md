@@ -102,7 +102,7 @@ Fluent Bit from upstream, `/opt/velox-agent`, the `velox-agent` user and the
 systemd unit (ADR-069 amendment 1; `veloxagent/README.md`):
 
 ```bash
-curl -fsSLO https://github.com/tornis-tecnologia/veloxsearch-oss/releases/download/velox-agent-v0.2.0/install.sh
+curl -fsSLO https://github.com/tornis-tecnologia/veloxsearch-oss/releases/download/velox-agent-v0.2.1/install.sh
 sudo bash install.sh --mesh https://<deployment>-mesh.<ip>.sslip.io --token <token> --insecure
 sudo velox-agent doctor
 ```

@@ -61,7 +61,7 @@ a cosign bundle per file. The console's *Add agent* page prints the commands
 with the Mesh URL and token filled in.
 
 ```bash
-curl -fsSLO https://github.com/tornis-tecnologia/veloxsearch-oss/releases/download/velox-agent-v0.2.0/install.sh
+curl -fsSLO https://github.com/tornis-tecnologia/veloxsearch-oss/releases/download/velox-agent-v0.2.1/install.sh
 sudo bash install.sh --mesh https://<deployment>-mesh.<domain> --token <token> [--insecure]
 ```
 

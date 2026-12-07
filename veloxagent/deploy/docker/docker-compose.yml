@@ -15,7 +15,7 @@
 
 services:
   velox-agent:
-    image: ${VELOX_AGENT_IMAGE:-docker.io/tornistecnologia/velox-agent:0.2.0}
+    image: ${VELOX_AGENT_IMAGE:-docker.io/tornistecnologia/velox-agent:0.2.1}
     # Build from a checkout instead: `docker compose build` (context = repo root)
     build:
       context: ../../..
