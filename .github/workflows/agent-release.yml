@@ -9,6 +9,12 @@ name: Agent release
 # previous `v*` release. `make_latest: false` keeps GitHub's "latest" marker
 # on the core: docs and users fetch `releases/latest/download/install.yaml`.
 #
+# The Velox Mesh image (docker.io/tornistecnologia/veloxsearch-mesh) ships in
+# the same release: same workspace, same version, and deploy/mesh/mesh.yaml
+# pins exactly that tag (#265 — the console's one-click install pulled an
+# image nothing ever published). A test in src/mesh.rs keeps the pin and the
+# workspace version equal.
+#
 # Built natively per architecture (an arm64 runner, not QEMU: a Rust release
 # build under emulation takes most of an hour), merged into one multi-arch
 # image afterwards.
@@ -19,6 +25,7 @@ on:
       - veloxagent/**
       - crates/velox-policy/**
       - crates/velox-integrations/**
+      - deploy/mesh/**
       - .github/workflows/agent-release.yml
 
 concurrency:
@@ -31,6 +38,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   IMAGE: docker.io/tornistecnologia/velox-agent
+  MESH_IMAGE: docker.io/tornistecnologia/veloxsearch-mesh
 
 jobs:
   gate:
@@ -138,6 +146,30 @@ jobs:
           digest=$(python3 -c 'import json;print(json.load(open("meta.json"))["containerimage.digest"])')
           echo "$digest" > "dist/digest-${{ matrix.arch }}"
 
+      # The Mesh: deploy/mesh/Dockerfile is runtime-only (a glibc binary on
+      # trixie-slim), so the binary is built here on the native runner, the
+      # way deploy/mesh/build-image.sh does it locally. The runner's glibc is
+      # older than trixie's, so the binary runs on the base.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: veloxagent
+          key: mesh-${{ matrix.arch }}
+      - name: Mesh image, pushed by digest
+        env:
+          V: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path veloxagent/Cargo.toml --release --locked -p velox-mesh
+          stage=$(mktemp -d)
+          cp veloxagent/target/release/velox-mesh deploy/mesh/Dockerfile LICENSE "$stage/"
+          docker buildx build --platform "${{ matrix.platform }}" \
+            --build-arg VELOX_VERSION="$V" --build-arg VELOX_BUILD_COMMIT="$GITHUB_SHA" \
+            --output "type=image,name=$MESH_IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file mesh-meta.json "$stage"
+          digest=$(python3 -c 'import json;print(json.load(open("mesh-meta.json"))["containerimage.digest"])')
+          echo "$digest" > "dist/mesh-digest-${{ matrix.arch }}"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-${{ matrix.arch }}
@@ -180,6 +212,20 @@ jobs:
           echo "IMAGE_REF=$IMAGE:$V@$digest" >> "$GITHUB_ENV"
           rm dist/digest-*
 
+      - name: Mesh multi-arch manifest, signed
+        env:
+          V: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          refs=$(for f in dist/mesh-digest-*; do printf '%s@%s ' "$MESH_IMAGE" "$(cat "$f")"; done)
+          # shellcheck disable=SC2086
+          docker buildx imagetools create -t "$MESH_IMAGE:$V" -t "$MESH_IMAGE:latest" $refs
+          digest=$(docker buildx imagetools inspect "$MESH_IMAGE:$V" --format '{{json .Manifest}}' \
+                   | python3 -c 'import json,sys;print(json.load(sys.stdin)["digest"])')
+          cosign sign --yes "$MESH_IMAGE@$digest"
+          echo "MESH_IMAGE_REF=$MESH_IMAGE:$V@$digest" >> "$GITHUB_ENV"
+          rm dist/mesh-digest-*
+
       # install.sh verifies these: SHA256SUMS always, the bundle when cosign
       # is on the host (certificate identity = this workflow on this repo).
       # .sigstore.json is the suffix OpenSSF Scorecard's Signed-Releases
@@ -208,6 +254,8 @@ jobs:
             echo '```'
             echo
             echo "Image: \`$IMAGE_REF\`"
+            echo
+            echo "Velox Mesh image: \`$MESH_IMAGE_REF\`"
           } > NOTES.md
 
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
