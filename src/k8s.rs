@@ -1677,26 +1677,67 @@ pub async fn ensure_mesh_ingress(
         )
         .await
         .context("applying the Velox Mesh route")?;
+    retire_mesh_routes(client, dep, &mesh_route_homes(Some(&ns))).await;
     Ok(())
+}
+
+/// Where else this deployment's Mesh route may live (#270): the route sits
+/// beside the Mesh's Service, so when the Mesh moves — `VELOX_MESH_URL` naming
+/// a Service in the control plane's namespace, then the installed Mesh in
+/// `velox-mesh` (ADR-072 amendment 5) — the old route stays behind with the
+/// same host. Two Ingresses on one host make the controller pick either, and
+/// the stale one answers 503 to every enrol. The namespaces a core-made route
+/// can be in are exactly these two (the RBAC grants ingress writes nowhere
+/// else a Mesh can run), so they are checked by name rather than listing
+/// Ingresses cluster-wide.
+fn mesh_route_homes(current: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for candidate in [ns(), crate::mesh::MESH_NAMESPACE] {
+        if Some(candidate) != current && !out.iter().any(|n| n == candidate) {
+            out.push(candidate.to_string());
+        }
+    }
+    out
+}
+
+/// Delete this deployment's Mesh route from each of `namespaces` — only a
+/// route whose owner annotation is this deployment's, since other
+/// deployments' routes (another tenant's, same name) share those namespaces.
+/// Best effort: a namespace that does not exist or is not readable is the
+/// common case, not an error.
+async fn retire_mesh_routes(client: &Client, dep: &Deployment, namespaces: &[String]) {
+    let name = mesh_route_name(dep);
+    for ns in namespaces {
+        let api = ingress_api(client, ns);
+        let Ok(Some(obj)) = api.get_opt(&name).await else {
+            continue;
+        };
+        if annotation_value(&obj, MESH_ROUTE_FOR).as_deref() == Some(mesh_route_owner(dep).as_str())
+        {
+            match api.delete(&name, &DeleteParams::default()).await {
+                Ok(_) => tracing::info!("removed the stale Velox Mesh route {ns}/{name}"),
+                Err(e) => tracing::warn!("removing the stale Velox Mesh route {ns}/{name}: {e}"),
+            }
+        }
+    }
 }
 
 /// Remove the deployment's Mesh route — only if it is this deployment's
 /// (the owner annotation), since it lives in a namespace other deployments'
 /// routes share.
+///
+/// Every place a route can be (#270), not only the current Mesh's: a route
+/// left behind by a Mesh that moved would otherwise outlive its deployment.
 async fn delete_mesh_ingress(client: &Client, dep: &Deployment) {
-    let Some((_, ns, _)) =
+    let mut homes = mesh_route_homes(None);
+    if let Some((_, ns, _)) =
         crate::mesh::configured_url().and_then(|u| crate::mesh::in_cluster_service(&u))
-    else {
-        return;
-    };
-    let api = ingress_api(client, &ns);
-    let name = mesh_route_name(dep);
-    let Ok(Some(obj)) = api.get_opt(&name).await else {
-        return;
-    };
-    if annotation_value(&obj, MESH_ROUTE_FOR).as_deref() == Some(mesh_route_owner(dep).as_str()) {
-        let _ = api.delete(&name, &DeleteParams::default()).await;
+    {
+        if !homes.contains(&ns) {
+            homes.push(ns);
+        }
     }
+    retire_mesh_routes(client, dep, &homes).await;
 }
 
 /// The installed Mesh's service token (ADR-072 amendment 5): `Some` when the
@@ -9891,6 +9932,25 @@ mod tests {
 
     /// ADR-072 amendment 4: the Mesh route is the agent face only, on TLS
     /// only, in the Mesh's namespace, and says whose it is.
+    /// #270: a route applied in one namespace is looked for, and retired,
+    /// in every other place a core-made route can be — never in the one it
+    /// was just applied to, and each namespace once.
+    #[test]
+    fn a_moved_mesh_retires_its_route_everywhere_else() {
+        assert_eq!(
+            mesh_route_homes(Some(crate::mesh::MESH_NAMESPACE)),
+            vec![ns().to_string()]
+        );
+        assert_eq!(
+            mesh_route_homes(Some(ns())),
+            vec![crate::mesh::MESH_NAMESPACE.to_string()]
+        );
+        assert_eq!(
+            mesh_route_homes(None),
+            vec![ns().to_string(), crate::mesh::MESH_NAMESPACE.to_string()]
+        );
+    }
+
     #[test]
     fn the_mesh_route_is_the_agent_face_over_tls_only() {
         let m = mesh_ingress_manifest(

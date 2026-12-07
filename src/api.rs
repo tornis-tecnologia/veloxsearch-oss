@@ -2875,6 +2875,15 @@ mod server {
     ) -> Result<Json<serde_json::Value>, ApiError> {
         let dep = scope.require(&req.deployment).await?;
         integration_id(&req.id)?;
+        // #272: a Spec 2.0 package has no 1.x manifest; say what to do
+        // instead of surfacing the registry's 404 as a 500.
+        if crate::catalog::is_spec2_only(&req.id).await {
+            return Err(ApiError::bad_request(format!(
+                "{} is a Spec 2.0 package: add it to a policy as a package \
+                 (mesh_save_policy with `packages`), not through add_integration",
+                req.id
+            )));
+        }
         if req.policy == crate::catalog::CLUSTER_TARGET {
             crate::catalog::install(&dep, &req.id, None, Some(&req.inputs))
                 .await
