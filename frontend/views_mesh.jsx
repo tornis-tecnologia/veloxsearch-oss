@@ -84,7 +84,7 @@ function yumRepo(flavour, releasever) {
    `velox-agent-v<version>` GitHub release — static musl tarballs, SHA256SUMS,
    install.sh — and the image built from the same Dockerfile. Bumped with
    veloxagent/Cargo.toml. */
-const AGENT_VERSION = "0.2.0";
+const AGENT_VERSION = "0.2.1";
 const AGENT_RELEASE = `https://github.com/tornis-tecnologia/veloxsearch-oss/releases/download/velox-agent-v${AGENT_VERSION}`;
 const AGENT_IMAGE = `docker.io/tornistecnologia/velox-agent:${AGENT_VERSION}`;
 

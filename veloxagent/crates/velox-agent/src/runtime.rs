@@ -280,10 +280,19 @@ pub async fn enrol(mesh: &str, token: &str, insecure: bool) -> Result<Identity, 
 /// The HTTP client every Mesh request goes through. WebPKI roots only
 /// (reqwest's `rustls-tls-webpki-roots-no-provider`), so `insecure` is the one
 /// way past a certificate no public CA signed — chosen at enrol, never implied.
+///
+/// Redirects are never followed (#271). A redirect turns the check-in's POST
+/// into a GET on whatever the Location names — an ingress's login page, a
+/// default backend — whose answer is then read as OpAMP and logged as an
+/// "unreadable answer" with no status, every round. Not following it makes
+/// the 3xx itself the answer, which [`describe_refusal`] reports with its
+/// Location, and keeps the bearer credential off any host the Mesh URL did
+/// not name.
 fn client(insecure: bool) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .danger_accept_invalid_certs(insecure)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())
 }
@@ -339,6 +348,9 @@ struct Engine {
     secrets: std::collections::BTreeMap<String, String>,
     /// Exported as `VELOX_STATE_DIR`; created before the engine starts.
     state: PathBuf,
+    /// Length of `engine.log` when the running engine was spawned, so a crash
+    /// is explained by what THIS engine printed, not by an older run's lines.
+    log_mark: u64,
 }
 
 impl Engine {
@@ -484,6 +496,9 @@ impl Engine {
         self.reap_stale();
         // Append, never truncate: a restart loop whose cause scrolled away is
         // the one case this file exists for.
+        self.log_mark = std::fs::metadata(self.log_path())
+            .map(|m| m.len())
+            .unwrap_or(0);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -516,6 +531,38 @@ impl Engine {
             return Err("the engine exited immediately after starting".into());
         }
         Ok(())
+    }
+
+    /// Why the engine is no longer running: its exit status and the lines it
+    /// tagged `[error]`/`[warn]` since it was spawned (#268). Called before a
+    /// restart, which would move the log mark past them.
+    fn crash_report(&mut self) -> String {
+        let code = self
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "exited".into());
+        let printed = read_from(&self.log_path(), self.log_mark);
+        let why = diagnostics(&printed);
+        if why.is_empty() {
+            format!("the engine stopped ({code})")
+        } else {
+            format!("the engine stopped ({code}): {why}")
+        }
+    }
+
+    /// Put the previous configuration back and start the engine on it. Used
+    /// when a newly applied configuration did not keep the engine up (#267):
+    /// one input the host cannot serve — a socket the service user may not
+    /// open — makes Fluent Bit abort the WHOLE configuration, so keeping the
+    /// new one would stop every stream that was flowing before it.
+    fn roll_back(&mut self) -> Result<(), String> {
+        if !self.files.previous.exists() {
+            return Err("no previous configuration to return to".into());
+        }
+        std::fs::rename(&self.files.previous, &self.files.live).map_err(|e| e.to_string())?;
+        self.start()
     }
 
     /// Write, validate, promote, restart — and put the previous file back if
@@ -608,21 +655,67 @@ impl Engine {
 /// worse than noise, since the operator would see a failure with no cause at
 /// all.
 fn diagnostics(raw: &str) -> String {
+    const MAX_LINES: usize = 5;
     let tagged: Vec<&str> = raw
         .lines()
         .map(str::trim_end)
         .filter(|l| l.contains("[error]") || l.contains("[warn]"))
         .collect();
     if !tagged.is_empty() {
-        return tagged.join("\n");
+        // The last ones: an engine in a restart loop repeats itself, and the
+        // fleet screen has room for a reason, not a log.
+        let start = tagged.len().saturating_sub(MAX_LINES);
+        return tagged[start..].join("\n");
     }
     let tail: Vec<&str> = raw
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let start = tail.len().saturating_sub(5);
+    let start = tail.len().saturating_sub(MAX_LINES);
     tail[start..].join("\n")
+}
+
+/// What a file holds from `offset` on, at most the last 64 KiB of it. A file
+/// that shrank (rotated, truncated by hand) is read from its start.
+fn read_from(path: &Path, offset: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX: u64 = 64 * 1024;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let from = if offset > len { 0 } else { offset };
+    let from = from.max(len.saturating_sub(MAX));
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_ok() {
+        let _ = f.take(MAX).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Whether the engine counts as healthy: up now, and not restarted within the
+/// last `window` (#268). Restarting a crashed engine and then reporting it
+/// `healthy` because the fresh process is alive at check-in time showed an
+/// engine crash-looping every round as a green fleet row.
+fn engine_healthy(
+    alive: bool,
+    last_crash: Option<std::time::Instant>,
+    window: std::time::Duration,
+) -> bool {
+    alive && last_crash.is_none_or(|t| t.elapsed() >= window)
+}
+
+/// A non-success answer as the operator needs to read it: the status, and for
+/// a redirect where it points — usually the sign that the Mesh URL names an
+/// ingress or proxy rather than the Mesh (#271).
+fn describe_refusal(status: reqwest::StatusCode, location: Option<&str>) -> String {
+    match location {
+        Some(to) if status.is_redirection() => format!(
+            "the Mesh answered {status}, redirecting to {to} — the Mesh URL must name the Mesh itself, not a page in front of it"
+        ),
+        _ => format!("the Mesh answered {status}"),
+    }
 }
 
 /// Check in forever. Returns only on an unrecoverable local problem; a Mesh
@@ -677,6 +770,7 @@ pub async fn run() -> Result<(), String> {
         creds: None,
         secrets: Default::default(),
         state: paths.engine_state(),
+        log_mark: 0,
     };
     // A restart of the agent must not stop collection: if a live config is
     // already on disk, bring the engine up on it before the first check-in.
@@ -702,6 +796,17 @@ pub async fn run() -> Result<(), String> {
     // Backoff between restart attempts, so an engine that cannot start does
     // not become a spawn loop. Resets as soon as one stays up.
     let mut restart_backoff = 1u64;
+    // #268: when the engine last had to be brought back, and why. Health stays
+    // false for three rounds after a crash, so a loop of crash-restart-crash
+    // never reads as healthy just because each check-in catches a fresh
+    // process.
+    let mut last_crash: Option<std::time::Instant> = None;
+    let mut engine_error = String::new();
+    // #267: a configuration just applied is on probation until it has kept
+    // the engine up for two rounds; if the engine dies inside that window the
+    // previous configuration comes back and the revision is reported Failed.
+    let mut probation_until: Option<std::time::Instant> = None;
+    let window = || std::time::Duration::from_secs(3 * poll_seconds());
 
     loop {
         seq += 1;
@@ -711,10 +816,30 @@ pub async fn run() -> Result<(), String> {
         // is the agent's whole job between check-ins, and it happens whether
         // or not the Mesh is reachable.
         if !engine.alive() && engine.files.live.exists() {
-            match engine.start() {
+            let started_once = engine.child.is_some();
+            if started_once {
+                engine_error = engine.crash_report();
+                last_crash = Some(std::time::Instant::now());
+                eprintln!("velox-agent: {engine_error}");
+            }
+            let on_probation = probation_until.is_some_and(|t| std::time::Instant::now() < t);
+            probation_until = None;
+            let revived = if started_once && on_probation && engine.files.previous.exists() {
+                status = velox_opamp::RemoteConfigStatuses::Failed;
+                error = format!("{engine_error} — rolled back to the previous configuration");
+                eprintln!("velox-agent: refused {applied_hash}: {error}");
+                engine.roll_back()
+            } else {
+                engine.start()
+            };
+            match revived {
                 Ok(()) => {
                     eprintln!("velox-agent: engine was down, restarted it");
-                    error.clear();
+                    // A start failure's message is stale once a start works;
+                    // a refused revision's reason is not, it stays.
+                    if !matches!(status, velox_opamp::RemoteConfigStatuses::Failed) {
+                        error.clear();
+                    }
                     restart_backoff = 1;
                 }
                 Err(e) => {
@@ -728,24 +853,36 @@ pub async fn run() -> Result<(), String> {
             }
         }
 
+        let alive = engine.alive();
+        let healthy = engine_healthy(alive, last_crash, window());
+        if healthy && last_crash.is_some() {
+            // Stable again for a whole window: the crash is history.
+            last_crash = None;
+            engine_error.clear();
+        }
+        let last_error = if engine_error.is_empty() {
+            error.clone()
+        } else {
+            engine_error.clone()
+        };
         let usage = meter.round(engine.child.as_ref().map(|c| c.id()));
         let msg = velox_opamp::AgentToServer {
             instance_uid: id.instance_uid.clone(),
             sequence_num: seq,
-            agent_description: Some(describe(&engine_version, engine.alive(), &usage)),
+            agent_description: Some(describe(&engine_version, healthy, &usage)),
             remote_config_status: Some(velox_opamp::RemoteConfigStatus {
                 last_remote_config_hash: applied_hash.clone(),
                 status,
                 error_message: error.clone(),
             }),
             health: Some(velox_opamp::ComponentHealth {
-                healthy: engine.alive(),
+                healthy,
                 start_time_unix_nano: started,
-                last_error: error.clone(),
-                status: if engine.alive() {
-                    "running".into()
-                } else {
-                    "stopped".into()
+                last_error,
+                status: match (alive, healthy) {
+                    (true, true) => "running".into(),
+                    (true, false) => "restarting".into(),
+                    (false, _) => "stopped".into(),
                 },
                 status_time_unix_nano: 0,
                 component_health_map: Default::default(),
@@ -765,6 +902,13 @@ pub async fn run() -> Result<(), String> {
             .await
         {
             Ok(res) if res.status().is_success() => {
+                let code = res.status();
+                let kind = res
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("no content type")
+                    .to_string();
                 match res.json::<velox_opamp::ServerToAgent>().await {
                     Ok(s2a) => {
                         // Credentials first: a configuration applied in this
@@ -847,6 +991,12 @@ pub async fn run() -> Result<(), String> {
                                             applied_hash = cfg.config_hash;
                                             status = velox_opamp::RemoteConfigStatuses::Applied;
                                             error.clear();
+                                            probation_until = Some(
+                                                std::time::Instant::now()
+                                                    + std::time::Duration::from_secs(
+                                                        2 * poll_seconds(),
+                                                    ),
+                                            );
                                             eprintln!("velox-agent: applied {applied_hash}");
                                         }
                                         Err(e) => {
@@ -869,10 +1019,18 @@ pub async fn run() -> Result<(), String> {
                             }
                         }
                     }
-                    Err(e) => eprintln!("velox-agent: unreadable answer: {e}"),
+                    Err(e) => {
+                        eprintln!("velox-agent: unreadable answer ({code}, {kind}): {e}")
+                    }
                 }
             }
-            Ok(res) => eprintln!("velox-agent: the Mesh answered {}", res.status()),
+            Ok(res) => {
+                let location = res
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok());
+                eprintln!("velox-agent: {}", describe_refusal(res.status(), location));
+            }
             Err(e) => eprintln!("velox-agent: check-in failed: {e}"),
         }
 
@@ -985,6 +1143,62 @@ mod tests {
     }
 
     /// Output with no level tags at all still has to say something.
+    #[test]
+    fn a_restart_loop_reports_its_last_reasons_only() {
+        let raw = (1..=9)
+            .map(|i| format!("[2026/12/07] [error] [input:docker_events] attempt {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let got = diagnostics(&raw);
+        assert_eq!(got.lines().count(), 5);
+        assert!(got.ends_with("attempt 9"), "{got}");
+    }
+
+    /// #268: a fresh process at check-in time is not health when the engine
+    /// had to be brought back inside the window.
+    #[test]
+    fn a_recent_crash_keeps_the_engine_unhealthy() {
+        use std::time::{Duration, Instant};
+        let w = Duration::from_secs(90);
+        assert!(engine_healthy(true, None, w));
+        assert!(!engine_healthy(false, None, w));
+        assert!(!engine_healthy(true, Some(Instant::now()), w));
+        let long_ago = Instant::now() - Duration::from_secs(120);
+        assert!(engine_healthy(true, Some(long_ago), w));
+    }
+
+    /// #271: a redirect is reported with where it points, not as an
+    /// unreadable body.
+    #[test]
+    fn a_redirect_names_its_location() {
+        let got = describe_refusal(reqwest::StatusCode::SEE_OTHER, Some("https://x/login"));
+        assert!(
+            got.contains("303") && got.contains("https://x/login"),
+            "{got}"
+        );
+        let got = describe_refusal(reqwest::StatusCode::FORBIDDEN, None);
+        assert_eq!(got, "the Mesh answered 403 Forbidden");
+    }
+
+    /// #268: the crash reason is what the engine printed since its own start.
+    #[test]
+    fn the_crash_reason_starts_at_the_mark() {
+        let dir = std::env::temp_dir().join(format!("velox-readfrom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("engine.log");
+        std::fs::write(&log, "[error] old run\n").unwrap();
+        let mark = std::fs::metadata(&log).unwrap().len();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut f, b"[error] permission denied: /var/run/docker.sock\n")
+            .unwrap();
+        let got = diagnostics(&read_from(&log, mark));
+        assert_eq!(got, "[error] permission denied: /var/run/docker.sock");
+        // A log that shrank under us is read from its start.
+        std::fs::write(&log, "[error] new\n").unwrap();
+        assert_eq!(diagnostics(&read_from(&log, mark)), "[error] new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn untagged_output_falls_back_to_the_tail() {
         let out = diagnostics("one\ntwo\nthree\n");
