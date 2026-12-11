@@ -14,6 +14,7 @@ back up and collect logs from a browser.
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Docker pulls](https://img.shields.io/docker/pulls/tornistecnologia/veloxsearch-oss?logo=docker&label=pulls)](https://hub.docker.com/r/tornistecnologia/veloxsearch-oss)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tornis-tecnologia/veloxsearch-oss/badge)](https://scorecard.dev/viewer/?uri=github.com/tornis-tecnologia/veloxsearch-oss)
+[![REUSE status](https://api.reuse.software/badge/github.com/tornis-tecnologia/veloxsearch-oss)](https://api.reuse.software/info/github.com/tornis-tecnologia/veloxsearch-oss)
 
 [Website](https://get.veloxsearch.ai) · [User guide](https://get.veloxsearch.ai/docs/en) · [Install](#install) · [How it compares](#how-it-compares) · [Discussions](https://github.com/tornis-tecnologia/veloxsearch-oss/discussions) · [Roadmap](docs/ROADMAP.md)
 

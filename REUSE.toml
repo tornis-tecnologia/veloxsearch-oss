@@ -1,0 +1,80 @@
+# REUSE (FSFE) spec 3.2 — https://reuse.software/spec-3.2/ — adopted in #235.
+#
+# Every annotation below uses precedence = "closest": per the spec, the
+# licensing information inside a file itself, when present, is associated and
+# the table is only the fallback. The inline SPDX headers — enforced for
+# .rs/.jsx/.js/.css/.sh (and most .py/.sql/.toml/.md) by
+# .github/scripts/check-headers.sh and the ci.yml "SPDX headers" job —
+# therefore keep precedence and remain the stricter, authoritative rule for
+# source files; that script is untouched by this adoption. The blanket below
+# covers the rest of the tree: files that cannot or do not carry an inline
+# header (.yml/.yaml, .md, .json, images, lockfiles, dotfiles, …).
+#
+# Vendored upstream material is annotated with its real licence — NOT this
+# project's AGPL — mirroring the "Bundled third-party material" section of
+# NOTICE. Same rationale as the check-headers.sh exemptions: we do not own
+# their copyright, so the annotation states theirs, and each licence used
+# gets its text in LICENSES/.
+
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (C) 2026 Tornis Desenvolvimento"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+# Vendored bootstrap manifests (NOTICE: cert-manager, the OpenSearch
+# Kubernetes Operator, Longhorn — all Apache-2.0 upstream). cert-manager.yaml
+# carries its upstream copyright line in the file, so only the licence is
+# restated here; the other two carry none, so the holder is attributed to
+# the upstream project's authors.
+[[annotations]]
+path = "deploy/bootstrap/cert-manager.yaml"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "deploy/bootstrap/longhorn.yaml"
+SPDX-FileCopyrightText = "The Longhorn Authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "deploy/bootstrap/operator.yaml"
+SPDX-FileCopyrightText = "The opensearch-k8s-operator Authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+# OpAMP protobuf definitions vendored verbatim from the OpAMP spec (their
+# provenance is recorded in proto/NOTICE.md); each file carries its own
+# "Copyright … OpenTelemetry Authors" header, so only the licence is
+# restated here.
+[[annotations]]
+path = "veloxagent/crates/velox-opamp/proto/opamp/**"
+SPDX-License-Identifier = "Apache-2.0"
+
+# proto/NOTICE.md is OUR document about those vendored files, but its prose
+# mentions "Copyright 2021 OpenTelemetry Authors", which the tool reads as the
+# file's own copyright line. The spec-blessed fix (REUSE-IgnoreStart/End
+# markers around the mention) would mean editing a file this change does not
+# own, so this annotation overrides instead and states the file's real
+# ownership.
+[[annotations]]
+path = "veloxagent/crates/velox-opamp/proto/NOTICE.md"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (C) 2026 Tornis Desenvolvimento"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+# The header-enforcement scripts quote the SPDX tag inside their grep
+# patterns and error messages ("grep -q \"SPDX-License-Identifier: …\"), and
+# the tool parses those quoted occurrences as broken license expressions even
+# though each script carries its own valid header up top. Same story as
+# above: editing the scripts for REUSE-Ignore markers is out of scope for this
+# change, so the table is authoritative for them instead. The values stated
+# are the ones their real headers already carry.
+[[annotations]]
+path = [
+  ".github/scripts/check-headers.sh",
+  ".github/scripts/vendor-plugin-catalog.sh",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (C) 2026 Tornis Desenvolvimento"
+SPDX-License-Identifier = "AGPL-3.0-only"
