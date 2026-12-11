@@ -54,6 +54,15 @@ are called out explicitly.
 - **ROADMAP** lists what shipped since 0.8, records stopping a deployment
   (hibernation) as an open question, and no longer says the SPA has no router.
 
+### Fixed
+- **The alert tray no longer covers the page header's actions.** A
+  deployment's standing popups (operator drift, single copy) sat in the
+  top-right corner on top of the ⋯ menu, so *Restart deployment* and *Delete
+  deployment* could not be clicked until the popups were muted. The tray now
+  starts below the view's page header — measured, so it follows a taller
+  header and the wrapped actions row of a narrow window — and sits below
+  dropdowns, so the menu opens over a popup instead of behind it.
+
 ## [0.16.1] - 2026-12-01
 
 ### Changed
