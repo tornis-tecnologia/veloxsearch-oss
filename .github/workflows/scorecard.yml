@@ -5,14 +5,19 @@ name: Scorecard
 # security policy, …). publish_results feeds the public API behind the README
 # badge (api.scorecard.dev) and deps.dev; the SARIF lands in code scanning so a
 # regression shows up next to the code. It runs on the default branch only —
-# the action refuses other branches when publishing.
+# the action refuses other branches when publishing, and since v2.6.0 it fails
+# the job outright: `##[error]Only the default branch main is supported.`
+# Measured 2026-12-04: every push to `develop` since aec3dea was red for that
+# reason, so a trigger on `develop` produces no result at all. The score is
+# defined for the default branch anyway; per-PR supply-chain signal comes from
+# CodeQL (.github/workflows/codeql.yml), not from here. Keep `main`.
 
 on:
   branch_protection_rule:
   schedule:
     - cron: "41 5 * * 1" # weekly, Monday 05:41 UTC — off the whole hour
   push:
-    branches: [develop]
+    branches: [main]
   workflow_dispatch:
 
 permissions: read-all
