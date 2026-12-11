@@ -39,6 +39,15 @@ are called out explicitly.
 - **`SUPPORT.md`, `MAINTAINERS.md` and `ADOPTERS.md`.** Where to ask what, the
   response-time goal (first answer within three business days), who maintains
   the project, and a table adopters can add themselves to.
+- **Integrations report whether they work (ADR-076).** Installing an
+  integration now ends in a verdict on its card: *Working*, *Waiting for data*
+  (what is expected and from where) or *Blocked* (why, with the exact
+  remediation, e.g. the API-server flags and audit policy when audit logging
+  is off, or the host-side route when control-plane nodes run no kubelet). A
+  preflight shows known blockers before the user commits. New routes
+  `/integration_preflight` and `/integration_status`; `/catalog_install` and
+  `/add_integration` return the status. The runtime ClusterRole gains `get`
+  on `/metrics` (audit-logging check).
 
 ### Changed
 - **The READMEs (en, pt-BR, es) lead with what VeloxSearch replaces.** A
@@ -100,6 +109,15 @@ are called out explicitly.
   from `_fields_for_wildcard` and written with the pattern, as the OTel stack
   already did. Best-effort: with no index behind the pattern yet, it is written
   as before.
+- **Index patterns stay fieldless when created before their index (ADR-076).**
+  The install now creates the index from its template first, so the pattern
+  gets its fields at install; fields that appear only with data are refreshed
+  after the install, on every status read and once at startup, which also heals
+  patterns earlier versions saved without fields.
+- **Retention stalls on a snapshot step with no repository.** Without
+  `velox-snapshots` registered, ISM failed every managed index in the snapshot
+  state and never deleted it. The policy is now `hot → delete` until a
+  repository is configured.
 
 ## [0.15.1] - 2026-11-30
 
