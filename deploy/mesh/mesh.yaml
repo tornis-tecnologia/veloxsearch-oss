@@ -108,7 +108,7 @@ spec:
           # Pinned, never `:latest` (#54): the Mesh's own version, from
           # veloxagent/Cargo.toml, which deploy/mesh/build-image.sh tags.
           # Pin to the digest the push prints once the image is published.
-          image: docker.io/tornistecnologia/veloxsearch-mesh:0.1.0
+          image: docker.io/tornistecnologia/veloxsearch-mesh:0.2.0
           imagePullPolicy: IfNotPresent
           # Same hardening as the core (#118): admissible under the
           # `restricted` Pod Security Standard. readOnlyRootFilesystem is safe

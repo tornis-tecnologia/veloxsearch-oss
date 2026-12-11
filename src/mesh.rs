@@ -1477,6 +1477,29 @@ mod tests {
         );
     }
 
+    /// #265: the manifest pinned 0.1.0 while the workspace (and the only
+    /// image anyone built) was 0.2.0, so the one-click install pulled a tag
+    /// that never existed. The pin must be the Mesh's own version — the one
+    /// deploy/mesh/build-image.sh and agent-release.yml tag — so a version
+    /// bump that forgets the manifest fails here, not in ImagePullBackOff.
+    #[test]
+    fn the_manifest_pins_the_mesh_workspace_version() {
+        let workspace = include_str!("../veloxagent/Cargo.toml");
+        let version = workspace
+            .lines()
+            .find_map(|l| l.strip_prefix("version = \""))
+            .and_then(|v| v.strip_suffix('"'))
+            .expect("[workspace.package] version");
+        let docs = mesh_objects(None).unwrap();
+        let image = docs[2]["spec"]["template"]["spec"]["containers"][0]["image"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            image,
+            format!("docker.io/tornistecnologia/veloxsearch-mesh:{version}")
+        );
+    }
+
     /// A reinstall reads back the database password it wrote.
     #[test]
     fn the_mesh_pg_url_round_trips_its_password() {
