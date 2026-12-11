@@ -54,6 +54,12 @@ are called out explicitly.
 - **ROADMAP** lists what shipped since 0.8, records stopping a deployment
   (hibernation) as an open question, and no longer says the SPA has no router.
 
+### Security
+- Dependency updates for advisories published after 0.16.1, in the root and
+  `veloxagent` lockfiles: `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650,
+  -0659), `lettre` 0.11.26 (RUSTSEC-2026-0665 to -0669) and the yanked `serde`
+  1.0.230 (with `serde_core` and `serde_derive`). Lockfile-only.
+
 ## [0.16.1] - 2026-12-01
 
 ### Changed
