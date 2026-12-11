@@ -1607,6 +1607,35 @@ pub async fn view(deployment: Option<&Deployment>) -> CatalogView {
     build_view(state, &installed, &inputs)
 }
 
+/// Whether `id` is a Spec 2.0 package and nothing else (#272): in the
+/// registry's `packages/index.json` and not in the 1.x catalog. Such an id
+/// has no `integrations/<id>/manifest.yaml`, so the 1.x install path can only
+/// fail on the registry's 404 — which reached the operator as a 500 carrying
+/// a registry URL. A Spec 2.0 package is activated on a policy as a package
+/// (`mesh_save_policy` with `packages`, the Data tab's Add dialog), never here.
+pub async fn is_spec2_only(id: &str) -> bool {
+    let v2 = index().await;
+    let v1 = CACHE.load(&Registry::from_env(), DEFAULT_TTL).await;
+    spec2_only(
+        id,
+        v1.catalog.integrations.iter().map(|e| e.id.as_str()),
+        v2.index
+            .as_ref()
+            .into_iter()
+            .flat_map(|i| i.packages.iter().map(|p| p.id.as_str())),
+    )
+}
+
+/// The pure half of [`is_spec2_only`]. An unreachable index lists nothing,
+/// so the answer is then `false` and the 1.x path keeps its own errors.
+fn spec2_only<'a>(
+    id: &str,
+    mut v1: impl Iterator<Item = &'a str>,
+    mut v2: impl Iterator<Item = &'a str>,
+) -> bool {
+    v2.any(|p| p == id) && !v1.any(|p| p == id)
+}
+
 // ---------------------------------------------------------------------------
 // Install
 // ---------------------------------------------------------------------------
@@ -1908,6 +1937,19 @@ pub struct CatalogUninstallReq {
 
 #[cfg(test)]
 mod tests {
+
+    /// #272: only an id the 1.x catalog lacks is turned away from the 1.x
+    /// path; an id published both ways keeps working there.
+    #[test]
+    fn only_a_spec2_only_id_is_refused_by_the_one_x_path() {
+        let v1 = ["nginx", "postgres"];
+        let v2 = ["system", "nginx"];
+        assert!(spec2_only("system", v1.into_iter(), v2.into_iter()));
+        assert!(!spec2_only("nginx", v1.into_iter(), v2.into_iter()));
+        assert!(!spec2_only("postgres", v1.into_iter(), v2.into_iter()));
+        assert!(!spec2_only("nope", v1.into_iter(), v2.into_iter()));
+        assert!(!spec2_only("system", v1.into_iter(), std::iter::empty()));
+    }
     use super::*;
 
     /// A registry checkout to test the real packages against, or `None` (the
