@@ -723,11 +723,16 @@ fn diagnostics(raw: &str) -> String {
     tail[start..].join("\n")
 }
 
-/// What the engine said about stopping, in one line for the Mesh: the first
-/// `[error]` of the run — what actually went wrong — and, when it is a
-/// different line, the last one — the engine's own summary ("failed to
-/// initialize some components"). One without the other leaves the operator
+/// What the engine said about stopping, in one line for the Mesh: the cause
+/// — the `[error]` that actually stopped it — and, when it is a different
+/// line, the engine's own summary (the last `[error]`, e.g. "input
+/// initialization failed"). One without the other leaves the operator
 /// guessing which of the two they are reading; the pair is self-explaining.
+/// The cause is NOT simply the first error: the engine logs benign errors
+/// first and keeps going (a glob that matches no file is `[error] … read
+/// error, check permissions`), and the first line would name those instead of
+/// the fatal one. So the cause is the last non-benign line before the summary,
+/// preferring a line that carries an `errno=` or a known system failure.
 /// Falls back to `[warn]`, then to the last non-empty line, and is capped
 /// because it travels in every check-in until the engine has been stable for
 /// [`RESTART_WINDOW`] — an OpAMP message is not a log.
@@ -737,27 +742,31 @@ fn cause_line(log: &str) -> Option<String> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let errors: Vec<&str> = lines
+    let mut found: Vec<&str> = lines
         .iter()
         .copied()
         .filter(|l| l.contains("[error]"))
         .collect();
-    let warnings: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|l| l.contains("[warn]"))
-        .collect();
-    let found: &[&str] = if !errors.is_empty() {
-        &errors
-    } else {
-        &warnings
-    };
+    if found.is_empty() {
+        found = lines
+            .iter()
+            .copied()
+            .filter(|l| l.contains("[warn]"))
+            .collect();
+    }
     let mut picked: Vec<&str> = Vec::new();
-    if let (Some(first), Some(last)) = (found.first(), found.last()) {
-        picked.push(first);
-        if first != last {
-            picked.push(last);
-        }
+    if let Some((summary, earlier)) = found.split_last() {
+        // `max_by_key` keeps the last of equal maxima: the line nearest the
+        // summary. Rank 0 (benign) is passed over while anything else exists;
+        // with nothing better, the first earlier line stays the cause.
+        let cause = earlier
+            .iter()
+            .copied()
+            .max_by_key(|l| cause_rank(l))
+            .filter(|l| cause_rank(l) > 0)
+            .or_else(|| earlier.first().copied());
+        picked.extend(cause.filter(|c| c != summary));
+        picked.push(summary);
     }
     if picked.is_empty() {
         // Untagged output: the last visible line, because an empty cause is
@@ -768,6 +777,28 @@ fn cause_line(log: &str) -> Option<String> {
         return None;
     }
     Some(truncate(&picked.join(" — "), 400))
+}
+
+/// How much a log line looks like the reason the engine stopped: 2 for a
+/// system failure (`errno=`, "Too many open files", …), 0 for the benign
+/// "glob matched nothing" read error, 1 for any other error.
+fn cause_rank(line: &str) -> u8 {
+    let globbed = line.contains("read error, check permissions:")
+        && line
+            .rsplit(':')
+            .next()
+            .is_some_and(|path| path.contains(['*', '?', '[']));
+    if globbed {
+        0
+    } else if line.contains("errno=")
+        || line.contains("Too many open files")
+        || line.contains("No space left")
+        || line.contains("Permission denied")
+    {
+        2
+    } else {
+        1
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1528,6 +1559,47 @@ mod tests {
         assert_eq!(cause_line(" \n\n"), None);
         let long = cause_line(&format!("[error] {}\n", "x".repeat(1000))).unwrap();
         assert!(long.chars().count() <= 401, "{}", long.chars().count());
+    }
+
+    /// Issue #280: Fluent Bit logs a glob that matches nothing as `[error]`
+    /// and carries on. The fatal line (inotify exhaustion) comes later and
+    /// must be the cause the fleet shows, not the benign first error.
+    #[test]
+    fn the_cause_skips_benign_glob_errors_and_names_the_fatal_line() {
+        let log = "[2026/12/13 18:32:04.727] [error] [input:tail:tail.5] read error, check permissions: /var/log/nginx/*access*.log\n\
+                   [2026/12/13 18:32:04.786] [error] [/tmp/fluent-bit/plugins/in_tail/tail_fs_inotify.c:425 errno=24] Too many open files\n\
+                   [2026/12/13 18:32:04.786] [error] failed initialize input tail.10\n\
+                   [2026/12/13 18:32:04.786] [error] [engine] input initialization failed\n";
+        let line = cause_line(log).unwrap();
+        assert!(line.contains("errno=24"), "{line}");
+        assert!(line.contains("Too many open files"), "{line}");
+        assert!(
+            line.ends_with("[engine] input initialization failed"),
+            "{line}"
+        );
+        assert!(!line.contains("nginx"), "{line}");
+
+        let docker = "[2026/12/13 18:40:00] [error] [/tmp/fluent-bit/plugins/in_docker_events/docker_events.c:57 errno=13] Permission denied\n\
+                      [2026/12/13 18:40:00] [error] [engine] input initialization failed\n";
+        let line = cause_line(docker).unwrap();
+        assert!(line.contains("errno=13"), "{line}");
+        assert!(line.contains("input initialization failed"), "{line}");
+
+        // A lone error is still reported, once; so is a lone benign one.
+        assert_eq!(
+            cause_line("[error] boom\n").as_deref(),
+            Some("[error] boom")
+        );
+        let benign = "[error] [input:tail:tail.5] read error, check permissions: /var/log/nginx/*access*.log\n";
+        let line = cause_line(benign).unwrap();
+        assert!(line.contains("nginx"), "{line}");
+        // Nothing fatal to prefer: the old pair (first, last) is kept.
+        let pair = "[error] [input:tail:tail.5] read error, check permissions: /a/*.log\n[error] [engine] gave up\n";
+        let line = cause_line(pair).unwrap();
+        assert!(
+            line.contains("/a/*.log") && line.contains("gave up"),
+            "{line}"
+        );
     }
 
     /// The credential never lands world-readable, and the identity survives a
