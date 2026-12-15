@@ -1498,10 +1498,16 @@ fn opensearch_route_manifest(
         "entryPoints": ["websecure"],
         "routes": [route],
     });
+    // `tls` is always present: an IngressRoute without it is a plain-HTTP
+    // router even on `websecure`, so every HTTPS request would 404. An empty
+    // block makes Traefik serve its default certificate (the sslip.io quick
+    // start has no secret); a named secret replaces it.
     let tls_secret = access.tls_secret.trim();
-    if !tls_secret.is_empty() {
-        spec["tls"] = serde_json::json!({ "secretName": tls_secret });
-    }
+    spec["tls"] = if tls_secret.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({ "secretName": tls_secret })
+    };
     serde_json::json!({
         "apiVersion": "traefik.io/v1alpha1",
         "kind": "IngressRoute",
@@ -10032,6 +10038,34 @@ mod tests {
             &[],
         );
         assert!(m["spec"].get("tls").is_none());
+    }
+
+    #[test]
+    fn opensearch_route_without_tls_secret_still_has_tls_block() {
+        // Regression (#279): no `tls` key made Traefik answer 404 on websecure.
+        let m = opensearch_route_manifest(&ingress_access(""), &test_dep(), "os.example.com", &[]);
+        assert_eq!(m["spec"]["tls"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn opensearch_route_whitespace_tls_secret_is_empty_tls_block() {
+        let m =
+            opensearch_route_manifest(&ingress_access("   "), &test_dep(), "os.example.com", &[]);
+        assert_eq!(m["spec"]["tls"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn opensearch_route_with_tls_secret_names_it() {
+        let m = opensearch_route_manifest(
+            &ingress_access("client-wildcard-tls"),
+            &test_dep(),
+            "os.example.com",
+            &[],
+        );
+        assert_eq!(
+            m["spec"]["tls"],
+            serde_json::json!({ "secretName": "client-wildcard-tls" })
+        );
     }
 
     #[test]
