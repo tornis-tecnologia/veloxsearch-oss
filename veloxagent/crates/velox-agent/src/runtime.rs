@@ -260,8 +260,13 @@ pub async fn enrol(mesh: &str, token: &str, insecure: bool) -> Result<Identity, 
         .map_err(|e| format!("cannot reach the Mesh at {mesh}: {e}"))?;
     if !res.status().is_success() {
         let code = res.status();
-        let msg = res.text().await.unwrap_or_default();
-        return Err(format!("the Mesh refused the enrollment ({code}): {msg}"));
+        let location = res
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body = res.text().await.unwrap_or_default();
+        return Err(enrol_refusal(code, location.as_deref(), &body));
     }
     #[derive(serde::Deserialize)]
     struct Out {
@@ -643,6 +648,16 @@ fn describe_refusal(status: reqwest::StatusCode, location: Option<&str>) -> Stri
             "the Mesh answered {status}, redirecting to {to} — the Mesh URL must name the Mesh itself, not a page in front of it"
         ),
         _ => format!("the Mesh answered {status}"),
+    }
+}
+
+/// The enrollment refusal: what the Mesh answered (and where a redirect
+/// pointed), then its body when it said anything (#281).
+fn enrol_refusal(status: reqwest::StatusCode, location: Option<&str>, body: &str) -> String {
+    let what = describe_refusal(status, location);
+    match body.trim() {
+        "" => format!("the Mesh refused the enrollment: {what}"),
+        body => format!("the Mesh refused the enrollment: {what}: {body}"),
     }
 }
 
@@ -1030,6 +1045,21 @@ mod tests {
         );
         let got = describe_refusal(reqwest::StatusCode::FORBIDDEN, None);
         assert_eq!(got, "the Mesh answered 403 Forbidden");
+    }
+
+    #[test]
+    fn enrol_refusal_names_the_redirect_and_the_body() {
+        use reqwest::StatusCode as S;
+        let got = enrol_refusal(S::SEE_OTHER, Some("http://h:1/moved"), "");
+        assert!(
+            got.contains("303") && got.contains("http://h:1/moved"),
+            "{got}"
+        );
+        assert!(!got.trim_end().ends_with(':'), "{got}");
+        let got = enrol_refusal(S::FORBIDDEN, None, " bad token\n");
+        assert!(got.ends_with("403 Forbidden: bad token"), "{got}");
+        let got = enrol_refusal(S::INTERNAL_SERVER_ERROR, None, "");
+        assert!(got.ends_with("500 Internal Server Error"), "{got}");
     }
 
     #[test]
