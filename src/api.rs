@@ -2664,10 +2664,12 @@ mod server {
         // The destination must be a deployment this caller owns: a policy is
         // a write of that deployment's data path.
         let dep = scope.require(&req.deployment).await?;
-        let revision = crate::mesh::save_policy(&req, &dep, scope.tenant_id())
+        let (revision, warnings) = crate::mesh::save_policy_warned(&req, &dep, scope.tenant_id())
             .await
             .map_err(mesh_err)?;
-        Ok(Json(serde_json::json!({ "revision": revision })))
+        Ok(Json(
+            serde_json::json!({ "revision": revision, "warnings": warnings }),
+        ))
     }
 
     /// Mint an enrollment token for one of the deployment's policies.

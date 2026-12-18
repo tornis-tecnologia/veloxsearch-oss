@@ -3381,24 +3381,9 @@ async fn ensure_dashboards(dep: &Deployment, workspace: &str, data_connection_id
         Err(e) => tracing::error!("otel stack: creating dashboards for {deployment}: {e}"),
         Ok(r) => {
             let status = r.status();
-            let body: serde_json::Value = r.json().await.unwrap_or_default();
-            let failed: Vec<String> = body
-                .get("saved_objects")
-                .and_then(|v| v.as_array())
-                .map(|objs| {
-                    objs.iter()
-                        .filter(|o| o.get("error").is_some())
-                        .filter_map(|o| {
-                            Some(format!(
-                                "{}: {}",
-                                o.get("id")?.as_str()?,
-                                o.get("error")?.get("message")?.as_str()?
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !status.is_success() || !failed.is_empty() {
+            let text = r.text().await.unwrap_or_default();
+            let failed = crate::integrations::bulk_create_failures(status.as_u16(), &text);
+            if !failed.is_empty() {
                 tracing::error!(
                     "otel stack: dashboards for {deployment} returned {status}; rejected: {failed:?}"
                 );

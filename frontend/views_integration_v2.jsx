@@ -426,7 +426,8 @@ function AddPackageDialog({ open, onClose, lang, d, item, policies, agentsByPoli
         id: pid, name: body.name || pid, deployment: d.id, integrations: [],
         packages, secrets: built.secrets, endpoints: body.endpoints || {},
       });
-      onToast && onToast(t.pkg_done.replace("{name}", name).replace("{policy}", pid).replace("{rev}", r.revision), true);
+      const warns = (r && r.warnings) || [];
+      onToast && onToast(t.pkg_done.replace("{name}", name).replace("{policy}", pid).replace("{rev}", r.revision) + (warns.length ? ` — ${t.pkg_warn}: ${warns.join("; ")}` : ""), !warns.length);
       onDone && onDone(pid, r);
       onClose && onClose();
     } catch (e) {
