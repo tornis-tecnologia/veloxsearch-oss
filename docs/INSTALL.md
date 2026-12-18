@@ -458,6 +458,15 @@ the create wizard — is at [`.github/assets/demo.gif`](../.github/assets/demo.g
    Creation is gated on storage-ready (this is when Longhorn is installed, if it
    is missing); OpenSearch then comes up node by node and turns green at the end.
 
+**Hosts that log only to journald (Debian 13, Fedora, Arch, recent RHEL-likes).**
+These hosts have no `/var/log/syslog`, `/var/log/messages` or `/var/log/auth.log`,
+so the System integration's `syslog` and `auth` streams read nothing while the
+agent still reports healthy (#282). Turn on the System integration's `journal`
+stream (data stream `logs-system.journal-default`; the agent user is already in
+`systemd-journal`), or install rsyslog (`apt install rsyslog` / `dnf install
+rsyslog`) to keep the file streams; the `auth` stream's OCSF parsing needs the
+file. `veloxagent/deploy/install.sh` prints this as a warning when it detects such a host.
+
 ---
 
 ## 5. Bring your own domain + TLS certificate (issue #54)

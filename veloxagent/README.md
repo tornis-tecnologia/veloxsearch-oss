@@ -74,6 +74,11 @@ What it does, and the result on the host:
 - downloads the agent and checks it against `SHA256SUMS`, plus the cosign
   signature when `cosign` is installed;
 - creates the `velox-agent` system user, in `adm`/`systemd-journal`;
+  on a host that logs only to journald (Debian 13, Fedora, Arch: no
+  `/var/log/syslog` or `auth.log`) it warns that the System integration's
+  `syslog` and `auth` streams will read nothing: turn on its `journal` stream,
+  or install rsyslog (`apt install rsyslog` / `dnf install rsyslog`) to keep the
+  file streams (the `auth` stream's OCSF parsing needs the file);
 - lays out `/opt/velox-agent/{bin,etc/agent.env,state}`, with the state
   `0700` and owned by that user;
 - writes `velox-agent.service`. The unit runs as `velox-agent` with
