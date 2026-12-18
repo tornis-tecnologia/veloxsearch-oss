@@ -60,8 +60,11 @@ bounds the design:
    maximum: hot 1:16 / 1:32, warm 1:128 / 1:256, cold 1:512 / 1:1500. CPU follows
    memory: 1 vCPU per 4 GB on hot, masters and coordinating, per 8 GB on warm, per
    16 GB on cold, per 2 GB on ML and Dashboards; limit = 2 × request, floor 500m.
-6. **Masters:** above 5 OpenSearch data nodes a deployment always has 3 dedicated
-   masters; at 5 or fewer `cluster_manager` stays on the `nodes` pool. Never 2 —
+6. **Masters:** above 5 OpenSearch nodes a deployment always has 3 dedicated
+   masters; at 5 or fewer `cluster_manager` stays on the `nodes` pool. The count is
+   every OpenSearch node of every pool (hot, warm, cold, ML, coordinating), not the
+   data nodes only; the dedicated masters themselves and Dashboards (not an
+   OpenSearch node) are not counted. Never 2 —
    the restart guard above lets the second restart drop quorum.
 7. **Day-2 changes are intents on the CR** (ADR-052's shape), walked by a pure
    planner only while the deployment is settled (ADR-050), one at a time, each with

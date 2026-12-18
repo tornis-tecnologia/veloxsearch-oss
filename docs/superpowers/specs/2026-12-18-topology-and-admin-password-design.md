@@ -110,7 +110,7 @@ cannot change their own password.
 ## PRs
 
 1. Console admin password change.
-2. `topology.rs` refactor + multi-pool rendering + ADR-076; no behaviour change.
+2. `topology.rs` refactor + multi-pool rendering + ADR-077; no behaviour change.
 3. Wizard tiers toggle, ratios, tiered ISM policy.
 4. Wizard dedicated pools + the >5-nodes masters rule.
 5. Day-2 simple: per-pool resize, add/remove ML / coordinating / Dashboards.
