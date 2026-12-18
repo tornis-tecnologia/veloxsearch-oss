@@ -180,7 +180,9 @@ function AccountBlock({ t, onToast }) {
       setCurrent(""); setPw(""); setConfirm("");
       onToast(t.acct_done);
     } catch (e) {
-      onToast(e.message);
+      // An error toast stays until dismissed: a refusal styled as success and
+      // gone in seconds reads as "changed".
+      onToast(e.message, false);
     } finally {
       setBusy(false);
     }

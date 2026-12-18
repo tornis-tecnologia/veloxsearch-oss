@@ -3554,6 +3554,7 @@ mod server {
     /// keeps polling K8s (detection is fundamentally poll, see ADR-005). Sits
     /// behind the auth middleware like every other `/api` route.
     pub fn sse_events(
+        headers: HeaderMap,
         scope: Scope,
     ) -> impl std::future::Future<
         Output = axum::response::sse::Sse<
@@ -3565,21 +3566,36 @@ mod server {
             // The scope is captured ONCE, from the cookie that opened the
             // stream, and every tick re-lists through it — a long-lived stream
             // is scoped exactly like a one-shot read.
-            let stream = futures::stream::unfold((0u64, scope), |(i, scope)| async move {
-                if i > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                }
-                let ev = match crate::k8s::list_deployments(&scope).await {
-                    Ok(v) => {
-                        let dtos: Vec<ClusterStatus> = v.into_iter().map(to_dto).collect();
-                        Event::default()
-                            .data(serde_json::to_string(&dtos).unwrap_or_else(|_| "[]".into()))
+            //
+            // The cookie is re-verified on every tick too: a stream outlives
+            // the session that opened it, and a password change rotates the
+            // signing secret precisely to end such sessions. Once the cookie
+            // stops verifying the stream ends, and EventSource's reconnect
+            // meets the auth guard like any other request.
+            let cookie = headers
+                .get(header::COOKIE)
+                .and_then(|c| c.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let stream = futures::stream::unfold((0u64, scope), move |(i, scope)| {
+                let cookie = cookie.clone();
+                async move {
+                    if i > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                        crate::auth::session_from_cookies(&cookie)?;
                     }
-                    // Comment frames are ignored by EventSource — keeps the pipe
-                    // warm through transient K8s errors instead of killing it.
-                    Err(e) => Event::default().comment(e.to_string()),
-                };
-                Some((Ok::<_, std::convert::Infallible>(ev), (i + 1, scope)))
+                    let ev = match crate::k8s::list_deployments(&scope).await {
+                        Ok(v) => {
+                            let dtos: Vec<ClusterStatus> = v.into_iter().map(to_dto).collect();
+                            Event::default()
+                                .data(serde_json::to_string(&dtos).unwrap_or_else(|_| "[]".into()))
+                        }
+                        // Comment frames are ignored by EventSource — keeps the pipe
+                        // warm through transient K8s errors instead of killing it.
+                        Err(e) => Event::default().comment(e.to_string()),
+                    };
+                    Some((Ok::<_, std::convert::Infallible>(ev), (i + 1, scope)))
+                }
             });
             Sse::new(stream).keep_alive(KeepAlive::default())
         }
