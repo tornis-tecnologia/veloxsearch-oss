@@ -472,6 +472,16 @@ falsa; nada é provisionado nela).
    instalado, se estiver faltando); o OpenSearch então sobe nó a nó e fica verde
    no final.
 
+**Hosts que logam só no journald (Debian 13, Fedora, Arch, RHEL recentes).**
+Esses hosts não têm `/var/log/syslog`, `/var/log/messages` nem
+`/var/log/auth.log`, então os streams `syslog` e `auth` da integração System não
+leem nada e o agente continua reportando saudável (#282). Ligue o stream
+`journal` da integração System (data stream `logs-system.journal-default`; o
+usuário do agente já está em `systemd-journal`), ou instale o rsyslog
+(`apt install rsyslog` / `dnf install rsyslog`) para manter os streams de
+arquivo; o parsing OCSF do stream `auth` precisa do arquivo. O
+`veloxagent/deploy/install.sh` imprime isto como aviso ao detectar um host assim.
+
 ---
 
 ## 5. Use o seu próprio domínio + certificado TLS (issue #54)

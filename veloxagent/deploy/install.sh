@@ -323,6 +323,13 @@ else
   done
 fi
 
+# A journald-only host (Debian 13, Fedora, Arch) has no syslog/auth files, so
+# the System integration's file streams read nothing while the agent looks
+# healthy (#282). Warn only; never fail the install.
+if [ ! -e /var/log/syslog ] && [ ! -e /var/log/messages ] && [ -d /run/systemd/journal ]; then
+  warn "this host logs only to the systemd journal: the System integration's syslog and auth streams will read nothing. Turn on its journal stream, or install rsyslog (apt install rsyslog / dnf install rsyslog) to keep the file streams (the auth stream's OCSF parsing needs the file)"
+fi
+
 install -d -m 0755 -o root -g root "$ROOT" "$ROOT/bin" "$ROOT/etc"
 install -d -m 0700 -o "$RUN_USER" -g "$RUN_GROUP" "$ROOT/state"
 install -m 0755 -o root -g root "$TMP/velox-agent" "$ROOT/bin/velox-agent.new"
