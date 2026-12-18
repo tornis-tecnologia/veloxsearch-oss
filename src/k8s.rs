@@ -3223,6 +3223,18 @@ pub struct Status {
     pub provisioning: crate::provisioning::ProvisioningState,
 }
 
+/// The node pair's three counts summed over every pool's StatefulSet:
+/// `(ready, replicas, updated)`, `None` for a StatefulSet that does not exist
+/// (yet), which counts zero. Pure (ADR-077).
+fn sum_pool_status(per_pool: &[Option<(i32, i32, i32)>]) -> (i32, i32, i32) {
+    per_pool
+        .iter()
+        .flatten()
+        .fold((0, 0, 0), |(r, d, u), (pr, pd, pu)| {
+            (r + pr, d + pd, u + pu)
+        })
+}
+
 async fn status_from(
     client: &Client,
     access: &crate::access::AccessConfig,
@@ -3243,12 +3255,10 @@ async fn status_from(
         .unwrap_or("unknown")
         .to_string();
 
-    // Read the configured spec (for the edit form).
+    // Read the configured spec (for the edit form). The form sizes the hot
+    // pool, wherever it sits in the list (ADR-077).
     let spec = obj.data.get("spec");
-    let pool = spec
-        .and_then(|s| s.get("nodePools"))
-        .and_then(|p| p.as_array())
-        .and_then(|a| a.first());
+    let pool = crate::topology::hot_pool(&obj.data);
     let replicas = pool
         .and_then(|p| p.get("replicas"))
         .and_then(|v| v.as_i64())
@@ -3340,18 +3350,30 @@ async fn status_from(
         .clone()
         .unwrap_or_else(|| ns().to_string());
     let sts: Api<StatefulSet> = Api::namespaced(client.clone(), &obj_ns);
-    let (nodes_ready, nodes_desired, nodes_updated) =
-        match sts.get_opt(&format!("{name}-nodes")).await {
+    // Every pool is its own StatefulSet `<name>-<component>` (ADR-077); the
+    // node pair is over all of them. A CR whose pools could not be read
+    // still looks for the one pool every deployment has.
+    let spec_pools = crate::topology::spec_pools(&obj.data);
+    let components: Vec<String> = if spec_pools.is_empty() {
+        vec![crate::topology::PoolKind::Hot.component().to_string()]
+    } else {
+        spec_pools.iter().map(|(c, _)| c.clone()).collect()
+    };
+    let mut per_pool = Vec::with_capacity(components.len());
+    for component in &components {
+        per_pool.push(match sts.get_opt(&format!("{name}-{component}")).await {
             Ok(Some(s)) => {
                 let st = s.status.unwrap_or_default();
-                (
+                Some((
                     st.ready_replicas.unwrap_or(0),
                     st.replicas,
                     st.updated_replicas.unwrap_or(0),
-                )
+                ))
             }
-            _ => (0, 0, 0),
-        };
+            _ => None,
+        });
+    }
+    let (nodes_ready, nodes_desired, nodes_updated) = sum_pool_status(&per_pool);
 
     // Version + upgrade state (ADR-048). `status.version` is what the operator
     // considers running; the spec is what we asked for. They diverge exactly
@@ -3419,10 +3441,11 @@ async fn status_from(
     // the StatefulSet with one replica and scales it up, so `.status.replicas`
     // reports 1 for a 3-node cluster during a create (measured 2026-08-08) —
     // using it as the target would call a one-node cluster complete. The spec
-    // is the authority; the StatefulSet is the fallback for a CR we could not
-    // read the pool from.
-    let target_nodes = if replicas > 0 {
-        replicas as i32
+    // is the authority — summed over every pool (ADR-077); the StatefulSets
+    // are the fallback for a CR we could not read the pools from.
+    let spec_nodes: u32 = spec_pools.iter().map(|(_, r)| r).sum();
+    let target_nodes = if spec_nodes > 0 {
+        i32::try_from(spec_nodes).unwrap_or(i32::MAX)
     } else {
         nodes_desired
     };
@@ -3890,7 +3913,7 @@ async fn node_pool_age_secs(
     use k8s_openapi::api::core::v1::Pod;
     use k8s_openapi::chrono::{DateTime, Utc};
 
-    let prefix = format!("{name}-nodes-");
+    // Every pool's pods (ADR-077), by their whole name.
     let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let newest: Option<DateTime<Utc>> = match pods.list(&ListParams::default()).await {
         Ok(list) => list
@@ -3899,7 +3922,7 @@ async fn node_pool_age_secs(
                 p.metadata
                     .name
                     .as_deref()
-                    .is_some_and(|n| n.starts_with(&prefix))
+                    .is_some_and(|n| crate::topology::pool_of_pod(name, n).is_some())
             })
             .filter_map(|p| p.metadata.creation_timestamp.map(|t| t.0))
             .max(),
@@ -4307,12 +4330,12 @@ async fn remediate_wedged_recovery(namespace: &str, name: &str, index: &str) -> 
     //    the live pod list, never assumed.
     let client = client().await.ok()?;
     let pods: Api<Pod> = Api::namespaced(client, namespace);
-    let prefix = format!("{name}-nodes-");
+    //    Node pods of every pool (ADR-077), matched by their whole name.
     let node_pods: Vec<String> = match pods.list(&ListParams::default()).await {
         Ok(list) => list
             .into_iter()
             .filter_map(|p| p.metadata.name)
-            .filter(|n| n.starts_with(&prefix))
+            .filter(|n| crate::topology::pool_of_pod(name, n).is_some())
             .collect(),
         Err(e) => {
             tracing::warn!(
@@ -4959,14 +4982,12 @@ pub async fn pod_restarts(dep: &Deployment) -> Option<(i64, i64)> {
     let client = client().await.ok()?;
     let pods: Api<Pod> = Api::namespaced(client, dep.namespace());
     let list = pods.list(&ListParams::default()).await.ok()?;
-    let (nodes_prefix, dash_prefix) = (
-        format!("{}-nodes-", dep.name()),
-        format!("{}-dashboards", dep.name()),
-    );
+    let dash_prefix = format!("{}-dashboards", dep.name());
     let (mut nodes, mut dashboards) = (0i64, 0i64);
     for pod in list {
         let name = pod.metadata.name.as_deref().unwrap_or_default();
-        let slot = if name.starts_with(&nodes_prefix) {
+        // A node of any pool (ADR-077), matched by its whole name.
+        let slot = if crate::topology::pool_of_pod(dep.name(), name).is_some() {
             &mut nodes
         } else if name.starts_with(&dash_prefix) {
             &mut dashboards
@@ -5019,18 +5040,18 @@ async fn node_pod_block_in(namespace: &str, name: &str) -> crate::activity::Node
     }
 
     let mut out = crate::activity::NodesBlock::default();
-    let prefix = format!("{name}-nodes-");
     if let Ok(client) = client().await {
         use k8s_openapi::api::core::v1::Pod;
         let pods: Api<Pod> = Api::namespaced(client, namespace);
         if let Ok(list) = pods.list(&ListParams::default()).await {
             for pod in list {
-                if !pod
+                // A node of any pool (ADR-077), matched by its whole name.
+                let pool = pod
                     .metadata
                     .name
                     .as_deref()
-                    .is_some_and(|n| n.starts_with(&prefix))
-                {
+                    .and_then(|n| crate::topology::pool_of_pod(name, n));
+                if pool.is_none() {
                     continue;
                 }
                 let Some(status) = pod.status else { continue };
@@ -8156,6 +8177,18 @@ mod tests {
                            "limits": { "memory": mem, "cpu": "2" } },
             "persistence": node_persistence(true),
         })
+    }
+
+    /// ADR-077: ready/desired/updated are summed over every pool's
+    /// StatefulSet; one not created yet (a pool being added, or a create in
+    /// flight) counts as zeros, never as settled.
+    #[test]
+    fn status_sums_every_pools_statefulset_and_a_missing_one_counts_zero() {
+        assert_eq!(
+            sum_pool_status(&[Some((3, 3, 3)), None, Some((1, 2, 2))]),
+            (4, 5, 5)
+        );
+        assert_eq!(sum_pool_status(&[]), (0, 0, 0));
     }
 
     /// ADR-077: the save restates every pool; leaving one out of the
