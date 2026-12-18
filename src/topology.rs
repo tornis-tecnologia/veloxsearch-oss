@@ -361,6 +361,51 @@ mod tests {
         }
     }
 
+    /// The no-behaviour-change claim, checked against real CRs: every
+    /// deployment on a cluster must render back the `spec.nodePools` it
+    /// already has, minus what the save path handles itself (the restart
+    /// stamp in `annotations`, carried; a pre-ADR-035 `jvm`, dropped on save
+    /// since long before ADR-077). Read-only — produce the input with
+    ///
+    /// ```text
+    /// KUBECONFIG=~/.kube/k3s.yaml kubectl get opensearchclusters -A -o json > crs.json
+    /// VELOX_TOPOLOGY_CRS=crs.json cargo test live_crs_render_back_identically -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "needs VELOX_TOPOLOGY_CRS, a `kubectl get opensearchclusters -A -o json` dump"]
+    fn live_crs_render_back_identically() {
+        let path = std::env::var("VELOX_TOPOLOGY_CRS").expect("set VELOX_TOPOLOGY_CRS");
+        let list: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let items = list["items"].as_array().expect("a List");
+        assert!(!items.is_empty(), "the dump holds no OpenSearchCluster");
+        for item in items {
+            let id = format!(
+                "{}/{}",
+                item["metadata"]["namespace"].as_str().unwrap_or_default(),
+                item["metadata"]["name"].as_str().unwrap_or_default()
+            );
+            let written: Vec<Value> = item["spec"]["nodePools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{id}: no nodePools"))
+                .iter()
+                .map(|p| {
+                    let mut p = p.clone();
+                    let o = p.as_object_mut().unwrap();
+                    o.remove("annotations");
+                    o.remove("jvm");
+                    p
+                })
+                .collect();
+            let persistence = written[0]["persistence"].clone();
+            let rendered = Topology::from_cr(item)
+                .unwrap_or_else(|e| panic!("{id}: {e:#}"))
+                .unwrap_or_else(|| panic!("{id}: no topology"))
+                .render(&persistence);
+            assert_eq!(rendered, written, "{id}");
+            eprintln!("{id}: {} pool(s) render back unchanged", written.len());
+        }
+    }
+
     #[test]
     fn legacy_topology_renders_the_pre_topology_pool() {
         let persistence = longhorn();
