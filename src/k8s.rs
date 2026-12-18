@@ -678,11 +678,7 @@ async fn validate_disk_resize(client: &Client, dep: &Deployment, new_disk: &str)
     let Some(obj) = os_api(client, dep).get_opt(dep.name()).await? else {
         return Ok(()); // new cluster — nothing to compare against
     };
-    let Some(cur) = obj
-        .data
-        .pointer("/spec/nodePools/0/diskSize")
-        .and_then(|v| v.as_str())
-    else {
+    let Some(cur) = hot_disk_of(&obj.data) else {
         return Ok(()); // current size unknown — don't block
     };
     // Only consult the StorageClass when the size actually changes (a resize),
@@ -693,6 +689,14 @@ async fn validate_disk_resize(client: &Client, dep: &Deployment, new_disk: &str)
         crate::bootstrap::deployment_sc_allows_expansion(client).await?
     };
     disk_resize_check(cur, new_disk, sc_allows)
+}
+
+/// The hot pool's `diskSize` as the CR carries it — the pool the form sizes,
+/// wherever it sits in the list (ADR-077). Pure.
+fn hot_disk_of(data: &serde_json::Value) -> Option<&str> {
+    crate::topology::hot_pool(data)?
+        .get("diskSize")
+        .and_then(|v| v.as_str())
 }
 
 /// Pure shrink/grow decision for the disk-resize guard — split out so the rules
@@ -906,48 +910,6 @@ async fn ensure_admin_secret(client: &Client, dep: &Deployment) -> Result<()> {
     Ok(())
 }
 
-/// The deployment's single node pool for the OpenSearchCluster CR — the memory
-/// integration surface (#55, ADR-035). Two deliberate properties:
-///
-///  1. **No `jvm` field.** Omitting it is what hands JVM/heap management to
-///     the operator's built-in memory tuning: when a pool spec carries no
-///     explicit `-Xms/-Xmx`, the operator computes them as **half the memory
-///     request** and injects `OPENSEARCH_JAVA_OPTS` itself
-///     (`CalculateJvmHeapSizeSettings` + `AppendJvmHeapSizeSettings`, verified
-///     in the vendored operator — image v3.0.0, chart 3.0.14). An
-///     explicit `jvm` would OVERRIDE that capability, which is exactly what
-///     the previous hand-rendered `-Xms/-Xmx` string did.
-///  2. **Memory request = limit** (Guaranteed QoS). One user-facing number:
-///     what you set is what is scheduled, what bounds the pod, and what the
-///     operator halves for the heap — so a day-2 memory up/down is a plain
-///     resources patch and the heap follows automatically.
-fn node_pool(
-    replicas: u32,
-    disk: &str,
-    mem: &str,
-    cpu_req: &str,
-    cpu_lim: &str,
-    longhorn_sc: bool,
-) -> serde_json::Value {
-    serde_json::json!({
-        "component": "nodes",
-        "replicas": replicas,
-        "diskSize": disk,
-        "roles": ["cluster_manager", "data", "ingest"],
-        "resources": {
-            "requests": { "memory": mem, "cpu": cpu_req },
-            "limits": { "memory": mem, "cpu": cpu_lim }
-        },
-        // PVC-backed persistence (ADR-031): data survives pod reschedule.
-        // The volume is sized by `diskSize` above and pinned to the
-        // `longhorn` StorageClass only when that class exists (ADR-043/061);
-        // otherwise `storageClass` is omitted so the PVC rides the cluster's
-        // default. The storage gate that guarantees a usable class lives in
-        // bootstrap.rs (#13/#14).
-        "persistence": node_persistence(longhorn_sc)
-    })
-}
-
 /// Optional overrides on top of a sizing preset, plus extra opensearch.yml
 /// config and the monitoring targets to remember for this deployment.
 #[derive(Debug, Default)]
@@ -1061,6 +1023,17 @@ pub async fn create_cluster(
     // Namespace-first (#52): all resources below land in the deployment's
     // namespace, which for a tenant is the one ADR-044 provisioned for it.
     ensure_namespace_exists(&client, dep.namespace()).await?;
+    // The CR as it stands, read before anything is written: a save restates
+    // every node pool it holds (ADR-077), and a pool this console cannot
+    // restate refuses the save here — before the storage gate or the admin
+    // Secret touch the cluster — rather than being pruned by the apply below.
+    let existing = os_api(&client, dep).get_opt(name).await?;
+    let existing_topology = existing
+        .as_ref()
+        .map(|o| crate::topology::Topology::from_cr(&o.data))
+        .transpose()
+        .context("reading the deployment's node pools")?
+        .flatten();
     // Storage-ready gate (#14, ADR-031/043, flexible per ADR-061): the node
     // pool below claims a PVC, so never provision without usable storage. On
     // a cluster whose default SC is usable (Longhorn, foreign CSI, or
@@ -1101,7 +1074,6 @@ pub async fn create_cluster(
     // that cannot be undone (it rejects downgrades). An existing CR therefore
     // re-applies the versions it already runs; only a genuinely new one gets
     // `DEFAULT_VERSION`. The version moves via `upgrade_cluster()` alone.
-    let existing = os_api(&client, dep).get_opt(name).await?;
     let (mut node_version, mut dash_version) = versions_of(existing.as_ref().map(|o| &o.data));
     // A version chosen in the create wizard applies to a NEW deployment only.
     // On an existing CR the request is ignored on purpose: changing the version
@@ -1196,11 +1168,18 @@ pub async fn create_cluster(
     labels.insert(LABEL_SIZE.to_string(), size.to_string());
     labels.insert(LABEL_PURPOSE.to_string(), purpose.to_string());
 
+    // ADR-077: the form sizes the hot pool; every other pool the CR holds is
+    // restated as read. A new deployment (or a CR with no pools yet) gets the
+    // one-pool legacy topology, exactly what it rendered before.
+    let topology = match existing_topology {
+        Some(t) => t.with_hot(replicas, &disk, &mem, s.cpu_req, s.cpu_lim),
+        None => crate::topology::Topology::legacy(replicas, &disk, &mem, s.cpu_req, s.cpu_lim),
+    };
     let mut spec = cluster_spec(
         name,
         general,
         dashboards_spec(&dash_version, dashboards_replicas),
-        node_pool(replicas, &disk, &mem, s.cpu_req, s.cpu_lim, longhorn_sc),
+        topology.render(&node_persistence(longhorn_sc)),
     );
     carry_restart_stamps(&mut spec, existing.as_ref().map(|o| &o.data));
     let manifest = serde_json::json!({
@@ -1249,7 +1228,7 @@ fn cluster_spec(
     name: &str,
     general: serde_json::Value,
     dashboards: serde_json::Value,
-    node_pool: serde_json::Value,
+    node_pools: Vec<serde_json::Value>,
 ) -> serde_json::Value {
     serde_json::json!({
         "general": general,
@@ -1268,7 +1247,7 @@ fn cluster_spec(
         // rolling restarts and upgrades, and is deliberately left off.
         "confMgmt": { "smartScaler": true },
         "dashboards": dashboards,
-        "nodePools": [node_pool]
+        "nodePools": node_pools
     })
 }
 
@@ -2203,12 +2182,27 @@ fn carry_restart_stamps(spec: &mut serde_json::Value, existing: Option<&serde_js
             .map(str::to_string)
     };
     let key = RESTART_ANNOTATION.replace('/', "~1");
-    if let Some(stamp) = read(&format!("/spec/nodePools/0/annotations/{key}")) {
-        if let Some(pool) = spec
-            .get_mut("nodePools")
-            .and_then(|p| p.as_array_mut())
-            .and_then(|p| p.first_mut())
-        {
+    // Per pool, matched by component (ADR-077): each pool's stamp is its own
+    // pod template, so carrying one pool's onto another would restart it.
+    let stamps: Vec<(String, String)> = existing
+        .and_then(|d| d.pointer("/spec/nodePools"))
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let component = p.get("component")?.as_str()?;
+            let stamp = p.pointer(&format!("/annotations/{key}"))?.as_str()?;
+            Some((component.to_string(), stamp.to_string()))
+        })
+        .collect();
+    for pool in spec
+        .get_mut("nodePools")
+        .and_then(|p| p.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        let component = pool.get("component").and_then(|c| c.as_str());
+        if let Some((_, stamp)) = stamps.iter().find(|(c, _)| Some(c.as_str()) == component) {
             pool["annotations"] = serde_json::json!({ RESTART_ANNOTATION: stamp });
         }
     }
@@ -2235,10 +2229,16 @@ fn restart_wait_secs(
     now: k8s_openapi::chrono::DateTime<k8s_openapi::chrono::Utc>,
 ) -> Option<i64> {
     let key = RESTART_ANNOTATION.replace('/', "~1");
+    // The newest stamp on any pool: a restart stamps them all, but a pool
+    // added since carries none, and order says nothing (ADR-077).
     let last = data
-        .pointer(&format!("/spec/nodePools/0/annotations/{key}"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| k8s_openapi::chrono::DateTime::parse_from_rfc3339(s).ok())?;
+        .pointer("/spec/nodePools")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.pointer(&format!("/annotations/{key}"))?.as_str())
+        .filter_map(|s| k8s_openapi::chrono::DateTime::parse_from_rfc3339(s).ok())
+        .max()?;
     let age = (now - last.with_timezone(&k8s_openapi::chrono::Utc)).num_seconds();
     (age < RESTART_DEBOUNCE_SECS).then(|| RESTART_DEBOUNCE_SECS - age.max(0))
 }
@@ -8131,6 +8131,113 @@ pub async fn provision_tenant(t: &TenantIdentity, q: &TenantQuota) -> Result<()>
 
 #[cfg(test)]
 mod tests {
+    /// The one-pool `spec.nodePools` every deployment had before ADR-077.
+    fn legacy_pools(
+        replicas: u32,
+        disk: &str,
+        mem: &str,
+        cpu_req: &str,
+        cpu_lim: &str,
+    ) -> Vec<serde_json::Value> {
+        crate::topology::Topology::legacy(replicas, disk, mem, cpu_req, cpu_lim)
+            .render(&node_persistence(true))
+    }
+
+    fn pool_json(
+        component: &str,
+        replicas: u32,
+        disk: &str,
+        mem: &str,
+        roles: &[&str],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "component": component, "replicas": replicas, "diskSize": disk, "roles": roles,
+            "resources": { "requests": { "memory": mem, "cpu": "500m" },
+                           "limits": { "memory": mem, "cpu": "2" } },
+            "persistence": node_persistence(true),
+        })
+    }
+
+    /// ADR-077: the save restates every pool; leaving one out of the
+    /// server-side apply would drain and delete it.
+    #[test]
+    fn a_save_keeps_every_pool_the_cr_has() {
+        let ml = pool_json("ml", 2, "10Gi", "8Gi", &["ml"]);
+        let cr = serde_json::json!({ "spec": { "nodePools": [
+            pool_json("nodes", 3, "30Gi", "4Gi", &["cluster_manager", "data", "ingest"]),
+            ml.clone(),
+        ]}});
+        let topology = crate::topology::Topology::from_cr(&cr)
+            .unwrap()
+            .unwrap()
+            .with_hot(4, "30Gi", "4Gi", "500m", "2");
+        let spec = cluster_spec(
+            "prod",
+            serde_json::json!({ "version": "3.0.0" }),
+            dashboards_spec("3.0.0", 1),
+            topology.render(&node_persistence(true)),
+        );
+        let pools = spec["nodePools"].as_array().unwrap();
+        assert_eq!(pools.len(), 2, "{spec}");
+        assert_eq!(pools[0]["component"], "nodes");
+        assert_eq!(pools[0]["replicas"], 4);
+        assert_eq!(pools[1], ml);
+    }
+
+    /// Each pool keeps ITS stamp, matched by component, not position: pruning
+    /// one is a new pod template, an unasked rolling restart of that pool.
+    #[test]
+    fn a_save_carries_each_pools_own_restart_stamp() {
+        let stamped = |mut p: serde_json::Value, at: &str| {
+            p["annotations"] = serde_json::json!({ RESTART_ANNOTATION: at });
+            p
+        };
+        let hot = pool_json("nodes", 3, "30Gi", "4Gi", &["data", "ingest"]);
+        let ml = pool_json("ml", 2, "10Gi", "8Gi", &["ml"]);
+        let cr = serde_json::json!({ "spec": { "nodePools": [
+            stamped(hot.clone(), "2026-12-01T00:00:00Z"),
+            stamped(ml.clone(), "2026-12-02T00:00:00Z"),
+        ]}});
+        // The fresh spec lists ml first, to prove the match is by component.
+        let mut spec = cluster_spec(
+            "prod",
+            serde_json::json!({ "version": "3.0.0" }),
+            dashboards_spec("3.0.0", 1),
+            vec![ml, hot],
+        );
+        carry_restart_stamps(&mut spec, Some(&cr));
+        assert_eq!(
+            spec["nodePools"][0]["annotations"][RESTART_ANNOTATION],
+            "2026-12-02T00:00:00Z"
+        );
+        assert_eq!(
+            spec["nodePools"][1]["annotations"][RESTART_ANNOTATION],
+            "2026-12-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn the_disk_guard_reads_the_hot_pool_wherever_it_sits() {
+        let cr = serde_json::json!({ "spec": { "nodePools": [
+            pool_json("ml", 1, "10Gi", "8Gi", &["ml"]),
+            pool_json("nodes", 3, "30Gi", "4Gi", &["data", "ingest"]),
+        ]}});
+        assert_eq!(hot_disk_of(&cr), Some("30Gi"));
+        assert_eq!(hot_disk_of(&serde_json::json!({ "spec": {} })), None);
+    }
+
+    /// A stamp on any pool debounces the next restart, not only the first's.
+    #[test]
+    fn the_restart_debounce_reads_the_newest_stamp_of_any_pool() {
+        use k8s_openapi::chrono::{TimeZone, Utc};
+        let cr = serde_json::json!({ "spec": { "nodePools": [
+            { "component": "nodes", "annotations": { RESTART_ANNOTATION: "2026-11-30T11:00:00Z" } },
+            { "component": "ml", "annotations": { RESTART_ANNOTATION: "2026-11-30T12:00:00Z" } },
+        ]}});
+        let at = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 5).unwrap();
+        assert_eq!(restart_wait_secs(&cr, at), Some(RESTART_DEBOUNCE_SECS - 5));
+    }
+
     #[test]
     fn an_annotation_update_is_pinned_to_the_version_it_read() {
         // BUG-2: without the resourceVersion a stale writer's merge patch
@@ -10189,7 +10296,7 @@ mod tests {
                 "prod",
                 general,
                 dashboards_spec(&dash, dash_replicas),
-                node_pool(3, "10Gi", "2Gi", "500m", "1", true),
+                legacy_pools(3, "10Gi", "2Gi", "500m", "1"),
             );
             assert_eq!(spec["confMgmt"]["smartScaler"], true, "{spec}");
             // drainDataNodes is the rolling-restart switch, not this one.
@@ -10267,7 +10374,7 @@ mod tests {
     /// running, optionally already carrying a restart stamp.
     fn cr_restart(stamp: Option<&str>) -> serde_json::Value {
         let mut cr = serde_json::json!({ "spec": {
-            "nodePools": [ node_pool(3, "30Gi", "4Gi", "500m", "2", true) ],
+            "nodePools": legacy_pools(3, "30Gi", "4Gi", "500m", "2"),
             "dashboards": dashboards_spec("2.19.1", 1),
         }});
         if let Some(s) = stamp {
@@ -10353,7 +10460,7 @@ mod tests {
                 "c",
                 serde_json::json!({ "version": "2.19.1" }),
                 dashboards_spec("2.19.1", 1),
-                node_pool(3, "30Gi", "4Gi", "500m", "2", true),
+                legacy_pools(3, "30Gi", "4Gi", "500m", "2"),
             )
         };
         let mut spec = fresh();
@@ -10380,7 +10487,7 @@ mod tests {
     fn node_pool_delegates_heap_to_the_operator() {
         // ADR-035: the CR must NOT carry a `jvm` field — its absence is what
         // makes the operator compute -Xms/-Xmx = half the memory request.
-        let p = node_pool(3, "10Gi", "3Gi", "1", "2", true);
+        let p = legacy_pools(3, "10Gi", "3Gi", "1", "2").remove(0);
         assert!(
             p.get("jvm").is_none(),
             "jvm must be omitted (operator-managed)"
