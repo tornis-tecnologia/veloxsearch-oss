@@ -36,7 +36,7 @@
 //! (`ready > (total+1)/2`) lets the second one drop quorum.
 
 use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// The pools a deployment can have. The variant order is the render order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,8 +85,9 @@ impl PoolKind {
 /// it has always rendered them.
 pub const LEGACY_ROLES: [&str; 3] = ["cluster_manager", "data", "ingest"];
 
-/// One node pool, as far as this console models it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One node pool, as far as this console models it. Equality is the model's:
+/// a pool read off a CR equals the same pool built here, wherever it came from.
+#[derive(Clone, Debug)]
 pub struct Pool {
     pub kind: PoolKind,
     pub replicas: u32,
@@ -96,9 +97,61 @@ pub struct Pool {
     pub cpu_request: String,
     pub cpu_limit: String,
     pub roles: Vec<String>,
+    /// The pool as read off the CR, and the model's reading of it — `None`
+    /// for a pool this console is creating. What lets a save put back
+    /// everything the model does not name (scheduling, extra resources, a
+    /// request below the limit, `additionalConfig`, its own annotations and
+    /// volume claim): the model only overwrites what was edited.
+    read: Option<Box<(Map<String, Value>, Pool)>>,
 }
 
+impl PartialEq for Pool {
+    fn eq(&self, o: &Pool) -> bool {
+        (
+            self.kind,
+            self.replicas,
+            &self.disk,
+            &self.memory,
+            &self.cpu_request,
+            &self.cpu_limit,
+            &self.roles,
+        ) == (
+            o.kind,
+            o.replicas,
+            &o.disk,
+            &o.memory,
+            &o.cpu_request,
+            &o.cpu_limit,
+            &o.roles,
+        )
+    }
+}
+
+impl Eq for Pool {}
+
 impl Pool {
+    /// A pool this console is creating: nothing read off a CR to carry.
+    pub fn new(
+        kind: PoolKind,
+        replicas: u32,
+        disk: &str,
+        memory: &str,
+        cpu_request: &str,
+        cpu_limit: &str,
+        roles: Vec<String>,
+    ) -> Pool {
+        Pool {
+            kind,
+            replicas,
+            disk: disk.to_string(),
+            memory: memory.to_string(),
+            cpu_request: cpu_request.to_string(),
+            cpu_limit: cpu_limit.to_string(),
+            roles,
+            read: None,
+        }
+    }
+
     /// The pool as the OpenSearchCluster CR carries it — the memory
     /// integration surface (#55, ADR-035). Two deliberate properties:
     ///
@@ -117,20 +170,70 @@ impl Pool {
     ///
     /// `persistence` is `k8s::node_persistence`'s PVC block (ADR-031/061): the
     /// volume is sized by `diskSize` and pinned to `longhorn` only when that
-    /// class exists. The restart stamp in `annotations` is not modelled; the
-    /// save path carries it (`k8s::carry_restart_stamps`).
+    /// class exists.
+    ///
+    /// Those two rules are the hot pool's, the one the form sizes: it is
+    /// always rendered that way, and keeps whatever else it carries (any
+    /// `jvm` excepted). Every other pool read off a CR goes back **exactly as
+    /// read**, with only the fields that were edited overwritten — a save that
+    /// rewrote what it did not edit would change the pool's pod template and
+    /// restart it into something else (ADR-077). A new pool is rendered whole.
     pub fn render(&self, persistence: &Value) -> Value {
-        json!({
-            "component": self.kind.component(),
-            "replicas": self.replicas,
-            "diskSize": self.disk,
-            "roles": self.roles,
-            "resources": {
-                "requests": { "memory": self.memory, "cpu": self.cpu_request },
-                "limits": { "memory": self.memory, "cpu": self.cpu_limit }
-            },
-            "persistence": persistence
-        })
+        match (&self.read, self.kind) {
+            (Some(read), kind) if kind != PoolKind::Hot => {
+                let (raw, was) = read.as_ref();
+                Value::Object(self.carried(raw, was))
+            }
+            (read, _) => {
+                let mut out = read.as_ref().map(|r| r.0.clone()).unwrap_or_default();
+                out.remove("jvm");
+                out.insert("component".into(), json!(self.kind.component()));
+                out.insert("replicas".into(), json!(self.replicas));
+                out.insert("diskSize".into(), json!(self.disk));
+                out.insert("roles".into(), json!(self.roles));
+                for (side, cpu) in [("requests", &self.cpu_request), ("limits", &self.cpu_limit)] {
+                    set(&mut out, &["resources", side, "memory"], json!(self.memory));
+                    set(&mut out, &["resources", side, "cpu"], json!(cpu));
+                }
+                out.insert("persistence".into(), persistence.clone());
+                Value::Object(out)
+            }
+        }
+    }
+
+    /// A pool read off the CR, put back with only what was edited changed.
+    fn carried(&self, raw: &Map<String, Value>, was: &Pool) -> Map<String, Value> {
+        let mut out = raw.clone();
+        if self.replicas != was.replicas {
+            out.insert("replicas".into(), json!(self.replicas));
+        }
+        if self.disk != was.disk {
+            out.insert("diskSize".into(), json!(self.disk));
+        }
+        if self.roles != was.roles {
+            out.insert("roles".into(), json!(self.roles));
+        }
+        if self.memory != was.memory {
+            // An edited memory is one number again (ADR-035).
+            for side in ["requests", "limits"] {
+                set(&mut out, &["resources", side, "memory"], json!(self.memory));
+            }
+        }
+        if self.cpu_request != was.cpu_request {
+            set(
+                &mut out,
+                &["resources", "requests", "cpu"],
+                json!(self.cpu_request),
+            );
+        }
+        if self.cpu_limit != was.cpu_limit {
+            set(
+                &mut out,
+                &["resources", "limits", "cpu"],
+                json!(self.cpu_limit),
+            );
+        }
+        out
     }
 
     /// Read one pool off the CR. Missing numbers and strings read as `0` /
@@ -168,8 +271,36 @@ impl Pool {
             cpu_request: s("/resources/requests/cpu"),
             cpu_limit: s("/resources/limits/cpu"),
             roles,
+            read: None,
         }
+        .remembering(v)
     }
+
+    /// Keep `v` and this reading of it, so [`Pool::render`] can put back what
+    /// the model does not name.
+    fn remembering(mut self, v: &Value) -> Pool {
+        let raw = v.as_object().cloned().unwrap_or_default();
+        let was = self.clone();
+        self.read = Some(Box::new((raw, was)));
+        self
+    }
+}
+
+/// Set `value` at `path` inside `obj`, creating (or replacing non-object)
+/// intermediate objects.
+fn set(obj: &mut Map<String, Value>, path: &[&str], value: Value) {
+    let (last, parents) = path.split_last().expect("a non-empty path");
+    let mut cur = obj;
+    for key in parents {
+        let slot = cur
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !slot.is_object() {
+            *slot = Value::Object(Map::new());
+        }
+        cur = slot.as_object_mut().expect("just made an object");
+    }
+    cur.insert(last.to_string(), value);
 }
 
 /// Every pool of one deployment. Invariant: exactly one [`PoolKind::Hot`],
@@ -190,15 +321,15 @@ impl Topology {
         cpu_limit: &str,
     ) -> Topology {
         Topology {
-            pools: vec![Pool {
-                kind: PoolKind::Hot,
+            pools: vec![Pool::new(
+                PoolKind::Hot,
                 replicas,
-                disk: disk.to_string(),
-                memory: memory.to_string(),
-                cpu_request: cpu_request.to_string(),
-                cpu_limit: cpu_limit.to_string(),
-                roles: LEGACY_ROLES.map(String::from).to_vec(),
-            }],
+                disk,
+                memory,
+                cpu_request,
+                cpu_limit,
+                LEGACY_ROLES.map(String::from).to_vec(),
+            )],
         }
     }
 
@@ -350,15 +481,76 @@ mod tests {
     }
 
     fn pool(kind: PoolKind, replicas: u32, disk: &str, mem: &str, roles: &[&str]) -> Pool {
-        Pool {
+        Pool::new(
             kind,
             replicas,
-            disk: disk.into(),
-            memory: mem.into(),
-            cpu_request: "500m".into(),
-            cpu_limit: "1".into(),
-            roles: roles.iter().map(|r| r.to_string()).collect(),
-        }
+            disk,
+            mem,
+            "500m",
+            "1",
+            roles.iter().map(|r| r.to_string()).collect(),
+        )
+    }
+
+    /// Review finding (PR 2): a save re-rendered a carried pool from the
+    /// model and lost everything the model does not name — scheduling,
+    /// extra resources, a request below the limit, its own volume claim,
+    /// `additionalConfig` (where tiers keep `node.attr.temp`). Every one of
+    /// those is a new pod template, i.e. an unasked restart that comes back
+    /// different. A pool the save does not edit goes back exactly as read.
+    #[test]
+    fn a_carried_pool_goes_back_exactly_as_read() {
+        let ml = json!({
+            "component": "ml", "replicas": 2, "diskSize": "20Gi", "roles": ["ml"],
+            "nodeSelector": { "gpu": "true" },
+            "tolerations": [{ "key": "gpu", "operator": "Exists", "effect": "NoSchedule" }],
+            "additionalConfig": { "node.attr.temp": "warm" },
+            "annotations": { "example.com/owner": "data-team" },
+            "resources": {
+                "requests": { "memory": "8Gi", "cpu": "2" },
+                "limits": { "memory": "16Gi", "cpu": "4", "nvidia.com/gpu": 1 }
+            },
+            "persistence": { "pvc": { "accessModes": ["ReadWriteOnce"], "storageClass": "fast" } }
+        });
+        let hot = Topology::legacy(3, "10Gi", "2Gi", "500m", "1").render(&longhorn());
+        let saved = Topology::from_cr(&cr(json!([hot[0], ml])))
+            .unwrap()
+            .unwrap()
+            .with_hot(5, "20Gi", "4Gi", "1", "2")
+            .render(&longhorn());
+        assert_eq!(saved[1], ml);
+    }
+
+    /// The hot pool is the one the form edits: its sizing is rendered the
+    /// ADR-035 way (request = limit, no `jvm`, persistence from the storage
+    /// classification), and whatever else it carries stays.
+    #[test]
+    fn the_hot_pool_keeps_its_extras_but_never_a_jvm() {
+        let hot = json!({
+            "component": "nodes", "replicas": 3, "diskSize": "10Gi",
+            "roles": ["cluster_manager", "data", "ingest"],
+            "jvm": "-Xms1g -Xmx1g",
+            "nodeSelector": { "disk": "ssd" },
+            "additionalConfig": { "node.attr.temp": "hot" },
+            "resources": {
+                "requests": { "memory": "1Gi", "cpu": "500m" },
+                "limits": { "memory": "2Gi", "cpu": "1", "ephemeral-storage": "1Gi" }
+            },
+            "persistence": { "pvc": { "accessModes": ["ReadWriteOnce"] } }
+        });
+        let saved = Topology::from_cr(&cr(json!([hot])))
+            .unwrap()
+            .unwrap()
+            .with_hot(3, "10Gi", "4Gi", "500m", "1")
+            .render(&longhorn());
+        let p = &saved[0];
+        assert!(p.get("jvm").is_none(), "{p}");
+        assert_eq!(p["nodeSelector"], json!({ "disk": "ssd" }));
+        assert_eq!(p["additionalConfig"], json!({ "node.attr.temp": "hot" }));
+        assert_eq!(p["resources"]["requests"]["memory"], "4Gi");
+        assert_eq!(p["resources"]["limits"]["memory"], "4Gi");
+        assert_eq!(p["resources"]["limits"]["ephemeral-storage"], "1Gi");
+        assert_eq!(p["persistence"], longhorn());
     }
 
     /// The no-behaviour-change claim, checked against real CRs: every

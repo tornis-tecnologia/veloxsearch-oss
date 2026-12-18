@@ -2203,7 +2203,12 @@ fn carry_restart_stamps(spec: &mut serde_json::Value, existing: Option<&serde_js
     {
         let component = pool.get("component").and_then(|c| c.as_str());
         if let Some((_, stamp)) = stamps.iter().find(|(c, _)| Some(c.as_str()) == component) {
-            pool["annotations"] = serde_json::json!({ RESTART_ANNOTATION: stamp });
+            // Into the pool's annotations, beside whatever else it carries:
+            // replacing them would drop the rest, a new pod template too.
+            if !pool.get("annotations").is_some_and(|a| a.is_object()) {
+                pool["annotations"] = serde_json::json!({});
+            }
+            pool["annotations"][RESTART_ANNOTATION] = serde_json::json!(stamp);
         }
     }
     if let Some(stamp) = read(&format!("/spec/dashboards/annotations/{key}")) {
@@ -8247,6 +8252,34 @@ mod tests {
             spec["nodePools"][1]["annotations"][RESTART_ANNOTATION],
             "2026-12-01T00:00:00Z"
         );
+    }
+
+    /// Review finding (PR 2): carrying the stamp replaced a pool's whole
+    /// `annotations`, so a save dropped every other annotation the pool had —
+    /// a new pod template, an unasked restart.
+    #[test]
+    fn a_save_keeps_a_pools_other_annotations_beside_its_stamp() {
+        let mut ml = pool_json("ml", 2, "10Gi", "8Gi", &["ml"]);
+        ml["annotations"] = serde_json::json!({
+            "example.com/owner": "data-team",
+            RESTART_ANNOTATION: "2026-12-02T00:00:00Z",
+        });
+        let cr = serde_json::json!({ "spec": { "nodePools": [
+            pool_json("nodes", 3, "30Gi", "4Gi", &["data", "ingest"]),
+            ml.clone(),
+        ]}});
+        let topology = crate::topology::Topology::from_cr(&cr)
+            .unwrap()
+            .unwrap()
+            .with_hot(3, "30Gi", "4Gi", "500m", "2");
+        let mut spec = cluster_spec(
+            "prod",
+            serde_json::json!({ "version": "3.0.0" }),
+            dashboards_spec("3.0.0", 1),
+            topology.render(&node_persistence(true)),
+        );
+        carry_restart_stamps(&mut spec, Some(&cr));
+        assert_eq!(spec["nodePools"][1], ml, "{spec}");
     }
 
     #[test]
