@@ -159,6 +159,57 @@ function RetentionBlock({ t, onToast }) {
   );
 }
 
+// The installation admin's console password. The server is the authority on
+// every rule; the checks here only keep the button honest. A refusal (wrong
+// current password, env-managed credentials) comes back as the server's text.
+function AccountBlock({ t, onToast }) {
+  const [current, setCurrent] = useState("");
+  const [pw, setPw] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const bytes = new TextEncoder().encode(pw).length;
+  const pwErr = pw && (pw.length < 8 || bytes > 72) ? t.acct_hint : "";
+  const matchErr = confirm && confirm !== pw ? t.auth_e_match : "";
+  const blocked = !current || !pw || !confirm || !!pwErr || !!matchErr || pw === current;
+
+  async function submit() {
+    setBusy(true);
+    try {
+      await API.changePassword(current, pw, confirm);
+      setCurrent(""); setPw(""); setConfirm("");
+      onToast(t.acct_done);
+    } catch (e) {
+      // An error toast stays until dismissed: a refusal styled as success and
+      // gone in seconds reads as "changed".
+      onToast(e.message, false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div data-testid="account-password" style={{ display: "grid", gap: 4, maxWidth: 420 }}>
+      <Field label={t.acct_current} htmlFor="acct-current">
+        <input id="acct-current" className="input" type="password" autoComplete="current-password"
+          value={current} onChange={e => setCurrent(e.target.value)} />
+      </Field>
+      <Field label={t.acct_new} hint={t.acct_hint} error={pwErr} htmlFor="acct-new">
+        <input id="acct-new" className="input" type="password" autoComplete="new-password"
+          value={pw} onChange={e => setPw(e.target.value)} />
+      </Field>
+      <Field label={t.auth_confirm} error={matchErr} htmlFor="acct-confirm">
+        <input id="acct-confirm" className="input" type="password" autoComplete="new-password"
+          value={confirm} onChange={e => setConfirm(e.target.value)} />
+      </Field>
+      <div>
+        <Btn variant="primary" icon="check" disabled={busy || blocked} onClick={submit}
+          data-testid="account-password-submit">{t.acct_submit}</Btn>
+      </div>
+    </div>
+  );
+}
+
 // OpenSearch operator upgrade (#176, ADR-066). Every verdict is the server's:
 // what changes, what it costs each deployment, what blocks it. The button
 // arms only once a cluster admin has created the one-time grant, and the
@@ -463,6 +514,12 @@ function SettingsView({ lang, onToast, buildInfo, isTenant }) {
           </div>
         )}
       </FormSection>
+
+      {!isTenant && (
+        <FormSection title={t.set_h_account} desc={t.set_d_account} testid="set-account">
+          <AccountBlock t={t} onToast={onToast} />
+        </FormSection>
+      )}
 
       {!isTenant && (
         <FormSection title={t.set_h_ret} desc={t.ret_defaults_lead} testid="set-retention">

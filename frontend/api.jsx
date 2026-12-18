@@ -58,6 +58,9 @@ const API = {
   login: (username, password) => call("login", { username, password }),
   setupAdmin: (username, password, confirm) => call("setup_admin", { username, password, confirm }),
   logout: () => call("logout", {}),
+  // The installation admin's own console password. Rotates the session
+  // secret server-side: the response carries this tab's fresh cookie.
+  changePassword: (current, password, confirm) => call("change_password", { current, password, confirm }),
 
   // ── deployments ──────────────────────────────────────────────
   listDeployments: () => call("list_deployments", null, "GET"),

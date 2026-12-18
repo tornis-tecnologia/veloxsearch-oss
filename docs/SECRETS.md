@@ -18,16 +18,21 @@ does not own — an S3 endpoint, an LDAP directory, an SMTP relay.
 | --- | --- |
 | Namespace | `veloxsearch-system` |
 | Created by | `src/auth.rs`, at first-run setup |
-| Keys | `user`, `hash` (bcrypt), `session_secret` |
+| Keys | `username`, `password_hash` (bcrypt), `session_secret` |
 
 The admin account created on the first-run screen. The password is stored as a
 bcrypt hash — the plaintext exists only in the request that set it.
 `session_secret` is 32 random bytes generated at the same moment and used to
 HMAC-sign the session cookie.
 
-**Rotation.** Change the password through the UI. To force every session to log
-out, delete the Secret's `session_secret` key and restart the Pod — a new one is
-generated, and every outstanding cookie stops verifying.
+**Rotation.** Change the password in Settings → Administrator account. The same
+write rotates `session_secret`, so every outstanding cookie stops verifying —
+every console session ends, tenant users' included, and an open event stream
+ends at its next tick. To force everyone out, that is the way: **do not delete
+the `session_secret` key** — a Secret missing any of its three keys is treated
+as malformed, the console falls back to first-run mode, and `/setup` is open to
+whoever reaches it first. Credentials from `VELOX_ADMIN_PASSWORD` are changed in
+the installation's environment instead; the UI refuses them.
 
 > **The development fallback.** When there is no managed Secret,
 > `VELOX_SESSION_SECRET` is read from the environment, and when *that* is unset

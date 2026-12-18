@@ -49,9 +49,49 @@ enum AuthState {
     Env,
 }
 
-static STATE: RwLock<AuthState> = RwLock::new(AuthState::Unknown);
-/// When `STATE` was last probed, in epoch milliseconds (0 = never).
-static PROBED_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The cached credential, when it was stored, and a generation that every
+/// write of the Secret bumps. One lock for all three, so a reader never sees a
+/// state from one probe stamped with another's time.
+struct AuthCache {
+    state: AuthState,
+    /// Epoch milliseconds of the last store (0 = never).
+    probed_at_ms: u64,
+    generation: u64,
+}
+
+impl AuthCache {
+    const fn new() -> Self {
+        Self {
+            state: AuthState::Unknown,
+            probed_at_ms: 0,
+            generation: 0,
+        }
+    }
+
+    /// Keep a probe's result only if nothing wrote the Secret since the probe
+    /// started (`started` = the generation read before it). A probe is a K8s
+    /// GET: one that began before a password change and ended after it read
+    /// the old Secret, and storing it would bring the old password and the old
+    /// session secret back for another `RECHECK_MS`. Returns whether it stored.
+    fn store_probed(&mut self, st: AuthState, started: u64, now: u64) -> bool {
+        if started != self.generation {
+            return false;
+        }
+        self.state = st;
+        self.probed_at_ms = now;
+        true
+    }
+
+    /// What this process just wrote to the Secret: always stored, and it
+    /// outdates every probe already in flight.
+    fn store_written(&mut self, st: AuthState, now: u64) {
+        self.generation += 1;
+        self.state = st;
+        self.probed_at_ms = now;
+    }
+}
+
+static CACHE: RwLock<AuthCache> = RwLock::new(AuthCache::new());
 
 /// How long a cached first-run verdict is trusted. Short: the Secret can be
 /// created by something other than this process — another replica's `/setup`,
@@ -79,10 +119,9 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Store a probed state and stamp it.
-fn cache_state(st: AuthState) {
-    *STATE.write().unwrap() = st;
-    PROBED_AT_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+/// Store a state this process wrote to the Secret.
+fn cache_written(st: AuthState) {
+    CACHE.write().unwrap().store_written(st, now_ms());
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -96,7 +135,7 @@ fn admin_password() -> Option<String> {
 }
 /// Session-signing secret: managed (persisted in the Secret) > env > dev default.
 fn secret() -> String {
-    if let AuthState::Managed { session_secret, .. } = &*STATE.read().unwrap() {
+    if let AuthState::Managed { session_secret, .. } = &CACHE.read().unwrap().state {
         return session_secret.clone();
     }
     env_or("VELOX_SESSION_SECRET", "dev-insecure-change-me")
@@ -128,15 +167,23 @@ fn secret_str(s: &Secret, key: &str) -> Option<String> {
 /// unreachable): a state already known is kept, otherwise they fall back to
 /// Env rules for that request only.
 async fn load_state() -> AuthState {
-    let cur = STATE.read().unwrap().clone();
-    let age = now_ms().saturating_sub(PROBED_AT_MS.load(std::sync::atomic::Ordering::Relaxed));
+    let (cur, age, started) = {
+        let c = CACHE.read().unwrap();
+        let age = now_ms().saturating_sub(c.probed_at_ms);
+        (c.state.clone(), age, c.generation)
+    };
     if !needs_probe(&cur, age) {
         return cur;
     }
     match probe().await {
         Ok(st) => {
-            cache_state(st.clone());
-            st
+            let mut c = CACHE.write().unwrap();
+            if c.store_probed(st.clone(), started, now_ms()) {
+                st
+            } else {
+                // A write landed while this probe ran: it is newer.
+                c.state.clone()
+            }
         }
         Err(e) => {
             tracing::warn!("auth state probe failed (not cached): {e:#}");
@@ -204,7 +251,13 @@ pub async fn complete_setup(username: &str, password: &str) -> Result<()> {
     }
     let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST).context("hashing password")?;
     let session_secret = random_hex(32)?;
+    write_credentials(username, hash, session_secret).await
+}
 
+/// Persist the managed credentials Secret whole and refresh the cache. The one
+/// writer of `veloxsearch-credentials`: the first-run setup and a password
+/// change both land here, so the Secret's shape cannot drift between them.
+async fn write_credentials(username: &str, hash: String, session_secret: String) -> Result<()> {
     let client = crate::k8s::client().await?;
     let api: Api<Secret> = Api::namespaced(client, crate::k8s::ns());
     let manifest = serde_json::json!({
@@ -226,12 +279,109 @@ pub async fn complete_setup(username: &str, password: &str) -> Result<()> {
     .await
     .context("persisting credentials secret")?;
 
-    cache_state(AuthState::Managed {
+    cache_written(AuthState::Managed {
         user: username.to_string(),
         hash,
         session_secret,
     });
     Ok(())
+}
+
+/// Longest password bcrypt actually reads: it silently ignores every byte past
+/// the 72nd, so a longer one would "work" while only its prefix protects it.
+const MAX_PASSWORD_BYTES: usize = 72;
+
+/// The rules a new console password must meet. Pure, so they are unit-tested.
+/// The minimum is the one `/setup` enforces; refusing an unchanged password
+/// keeps "changed" meaning changed.
+pub fn validate_new_password(
+    current: &str,
+    new: &str,
+    confirm: &str,
+) -> std::result::Result<(), &'static str> {
+    if new != confirm {
+        return Err("passwords do not match");
+    }
+    if new.len() < 8 {
+        return Err("password must be at least 8 characters");
+    }
+    if new.len() > MAX_PASSWORD_BYTES {
+        return Err("password must be at most 72 bytes");
+    }
+    if new == current {
+        return Err("the new password is the same as the current one");
+    }
+    Ok(())
+}
+
+/// Why a password change was refused. Every variant but `Internal` is the
+/// caller's to fix; `api.rs` maps them onto status codes.
+#[derive(Debug)]
+pub enum ChangePasswordError {
+    /// The credential comes from `VELOX_ADMIN_PASSWORD` (or nothing is set up):
+    /// it lives in the install's environment, not in a Secret this process
+    /// owns, so it is changed there.
+    NotManaged,
+    /// The current password (or the session's user) does not match.
+    WrongCurrent,
+    Invalid(&'static str),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for ChangePasswordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotManaged => f.write_str(
+                "the admin password is set by VELOX_ADMIN_PASSWORD in the installation's \
+                 environment; change it there",
+            ),
+            Self::WrongCurrent => f.write_str("the current password is incorrect"),
+            Self::Invalid(why) => f.write_str(why),
+            Self::Internal(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+/// Change the managed admin password.
+///
+/// The session secret is rotated in the same write: every session signed with
+/// the old one ends, so a password changed because it leaked also cuts off
+/// whoever was using it. That is EVERY console session — tenant cookies (#79)
+/// are signed with the same secret, so with multi-tenant auth on, every
+/// organization user signs in again too; the UI says so. An open event stream
+/// ends at its next tick (`api::sse_events` re-verifies its cookie). The
+/// caller mints a fresh cookie with the new secret.
+/// Another replica trusts its cached credential for up to `RECHECK_MS`. The
+/// ADR-060 profile pseudonyms derive from this secret and change with it, as
+/// the profile schema doc already states for a rotation.
+pub async fn change_password(
+    user: &str,
+    current: &str,
+    new: &str,
+    confirm: &str,
+) -> std::result::Result<(), ChangePasswordError> {
+    // Read the Secret itself, not the cache, so the current password is checked
+    // against what is stored now. (Two changes racing on different replicas are
+    // still last-write-wins; the install runs one replica.)
+    let state = probe().await.map_err(ChangePasswordError::Internal)?;
+    let AuthState::Managed {
+        user: owner, hash, ..
+    } = state
+    else {
+        return Err(ChangePasswordError::NotManaged);
+    };
+    let user_ok = constant_eq(user.as_bytes(), owner.as_bytes());
+    if !(user_ok && bcrypt::verify(current, &hash).unwrap_or(false)) {
+        return Err(ChangePasswordError::WrongCurrent);
+    }
+    validate_new_password(current, new, confirm).map_err(ChangePasswordError::Invalid)?;
+    let hash = bcrypt::hash(new, bcrypt::DEFAULT_COST)
+        .context("hashing password")
+        .map_err(ChangePasswordError::Internal)?;
+    let session_secret = random_hex(32).map_err(ChangePasswordError::Internal)?;
+    write_credentials(&owner, hash, session_secret)
+        .await
+        .map_err(ChangePasswordError::Internal)
 }
 
 fn now() -> u64 {
@@ -636,5 +786,71 @@ mod tests {
         assert_eq!(login_redirect("/a.b"), "/login");
         assert_eq!(login_redirect("/a b"), "/login");
         assert_eq!(login_redirect(&format!("/{}", "x".repeat(300))), "/login");
+    }
+
+    fn managed(secret: &str) -> AuthState {
+        AuthState::Managed {
+            user: "admin".into(),
+            hash: format!("hash-{secret}"),
+            session_secret: secret.into(),
+        }
+    }
+
+    fn secret_of(c: &AuthCache) -> &str {
+        match &c.state {
+            AuthState::Managed { session_secret, .. } => session_secret,
+            _ => "",
+        }
+    }
+
+    /// A probe that started before a password change and finished after it
+    /// read the OLD Secret: caching it would bring the old password and the
+    /// old session secret back for another `RECHECK_MS`.
+    #[test]
+    fn a_probe_older_than_a_write_does_not_overwrite_it() {
+        let mut c = AuthCache::new();
+        c.store_probed(managed("old"), c.generation, 1);
+        let started = c.generation; // a probe starts here...
+        c.store_written(managed("new"), 2); // ...the change lands...
+        assert!(!c.store_probed(managed("old"), started, 3)); // ...the probe ends
+        assert_eq!(secret_of(&c), "new");
+        assert_eq!(c.probed_at_ms, 2);
+    }
+
+    #[test]
+    fn a_probe_with_no_write_in_between_is_cached() {
+        let mut c = AuthCache::new();
+        let started = c.generation;
+        assert!(c.store_probed(managed("s"), started, 7));
+        assert_eq!(secret_of(&c), "s");
+        assert_eq!(c.probed_at_ms, 7);
+    }
+
+    #[test]
+    fn new_password_rules() {
+        use super::validate_new_password as v;
+        assert!(
+            v("old-pass1", "short", "short").is_err(),
+            "below the /setup minimum"
+        );
+        assert!(
+            v("old-pass1", "new-pass-1", "new-pass-2").is_err(),
+            "confirm must match"
+        );
+        let long = "a".repeat(73);
+        assert!(
+            v("old-pass1", &long, &long).is_err(),
+            "bcrypt truncates past 72 bytes"
+        );
+        assert!(
+            v("old-pass1", "old-pass1", "old-pass1").is_err(),
+            "unchanged is not a change"
+        );
+        assert!(v("old-pass1", "new-pass-1", "new-pass-1").is_ok());
+        let max = "b".repeat(72);
+        assert!(
+            v("old-pass1", &max, &max).is_ok(),
+            "72 bytes is the bcrypt limit, inclusive"
+        );
     }
 }
