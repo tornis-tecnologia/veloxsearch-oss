@@ -830,6 +830,13 @@ mod server {
         pub confirm: String,
     }
 
+    #[derive(Deserialize)]
+    pub struct ChangePasswordReq {
+        pub current: String,
+        pub password: String,
+        pub confirm: String,
+    }
+
     /// Shared by `create_cluster` and `save_cluster` (same params as the old
     /// server fns; `nodes`/`memory`/`disk`/`config` are free-form strings the
     /// backend parses, `monitors` is a comma-separated list or null).
@@ -1395,6 +1402,34 @@ mod server {
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         // Auto-login: hand the new admin a session straight away.
         let token = crate::auth::make_token(&req.username);
+        Ok(cookie_response(crate::auth::session_cookie(&token)))
+    }
+
+    /// Every refusal is a 400 — including a wrong current password, because
+    /// the SPA reads a 401 as "the session is gone". Only the write is a 500.
+    fn change_password_error(e: crate::auth::ChangePasswordError) -> ApiError {
+        match e {
+            crate::auth::ChangePasswordError::Internal(_) => ApiError::internal(e),
+            _ => ApiError::bad_request(e.to_string()),
+        }
+    }
+
+    /// The installation admin changes the console password. The session secret
+    /// rotates with it (`auth::change_password`), so the caller gets a fresh
+    /// cookie here and every other session ends.
+    async fn change_password(
+        scope: Scope,
+        headers: HeaderMap,
+        Json(req): Json<ChangePasswordReq>,
+    ) -> Result<Response, ApiError> {
+        scope.require_admin()?;
+        let user = session(&headers)
+            .map(|s| s.user)
+            .ok_or_else(|| ApiError::unauthorized("no session"))?;
+        crate::auth::change_password(&user, &req.current, &req.password, &req.confirm)
+            .await
+            .map_err(change_password_error)?;
+        let token = crate::auth::make_token(&user);
         Ok(cookie_response(crate::auth::session_cookie(&token)))
     }
 
@@ -3588,6 +3623,7 @@ mod server {
         RoutePolicy { path: "/login", policy: Public, note: "credential exchange; mints the session the whole scope layer reads." },
         RoutePolicy { path: "/logout", policy: Authenticated, note: "behind the auth guard like every other /api route; clears the caller's OWN cookie and touches nothing else." },
         RoutePolicy { path: "/setup_admin", policy: Public, note: "pre-session by necessity, but reachable ONLY in first-run mode (auth::is_setup) and refused once an admin exists (auth::complete_setup)." },
+        RoutePolicy { path: "/change_password", policy: AdminOnly, note: "the installation admin's OWN console password; needs the current one, rotates the session secret (ends every other session). Env credentials are refused, not overwritten." },
         RoutePolicy { path: "/signup", policy: Public, note: "#79 self-serve; 404 unless VELOX_MULTITENANT_AUTH. Enumeration-safe by design." },
         RoutePolicy { path: "/verify_email", policy: Public, note: "#79; single-use token IS the authorization." },
         RoutePolicy { path: "/request_password_reset", policy: Public, note: "#79; answers 202 whether or not the account exists." },
@@ -3698,6 +3734,7 @@ mod server {
             .route(p("/login"), post(login))
             .route(p("/logout"), post(logout))
             .route(p("/setup_admin"), post(setup_admin))
+            .route(p("/change_password"), post(change_password))
             // -- tenant auth routes (#79)
             .route(p("/signup"), post(signup))
             .route(p("/verify_email"), post(verify_email))
@@ -3806,6 +3843,30 @@ mod server {
         #[test]
         fn every_mounted_route_is_declared() {
             let _ = routes();
+        }
+
+        /// The console password is the installation's; a tenant must never
+        /// reach it (they get `require_admin`'s 404).
+        #[test]
+        fn change_password_route_is_admin_only() {
+            let row = ROUTES
+                .iter()
+                .find(|r| r.path == "/change_password")
+                .expect("declared");
+            assert_eq!(row.policy, Policy::AdminOnly);
+        }
+
+        /// A wrong current password is a 400, not a 401: the SPA reads a 401
+        /// as "your session is gone" and the admin would be thrown out of a
+        /// form they only mistyped.
+        #[test]
+        fn change_password_refusals_are_400_and_the_write_is_500() {
+            use crate::auth::ChangePasswordError as E;
+            for e in [E::NotManaged, E::WrongCurrent, E::Invalid("x")] {
+                assert_eq!(change_password_error(e).status, StatusCode::BAD_REQUEST);
+            }
+            let e = change_password_error(E::Internal(anyhow::anyhow!("boom")));
+            assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
         }
 
         fn recency(timed: u64, recent: u64, newest: Option<&str>) -> crate::recipes::Recency {

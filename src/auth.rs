@@ -204,7 +204,13 @@ pub async fn complete_setup(username: &str, password: &str) -> Result<()> {
     }
     let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST).context("hashing password")?;
     let session_secret = random_hex(32)?;
+    write_credentials(username, hash, session_secret).await
+}
 
+/// Persist the managed credentials Secret whole and refresh the cache. The one
+/// writer of `veloxsearch-credentials`: the first-run setup and a password
+/// change both land here, so the Secret's shape cannot drift between them.
+async fn write_credentials(username: &str, hash: String, session_secret: String) -> Result<()> {
     let client = crate::k8s::client().await?;
     let api: Api<Secret> = Api::namespaced(client, crate::k8s::ns());
     let manifest = serde_json::json!({
@@ -232,6 +238,98 @@ pub async fn complete_setup(username: &str, password: &str) -> Result<()> {
         session_secret,
     });
     Ok(())
+}
+
+/// Longest password bcrypt actually reads: it silently ignores every byte past
+/// the 72nd, so a longer one would "work" while only its prefix protects it.
+const MAX_PASSWORD_BYTES: usize = 72;
+
+/// The rules a new console password must meet. Pure, so they are unit-tested.
+/// The minimum is the one `/setup` enforces; refusing an unchanged password
+/// keeps "changed" meaning changed.
+pub fn validate_new_password(
+    current: &str,
+    new: &str,
+    confirm: &str,
+) -> std::result::Result<(), &'static str> {
+    if new != confirm {
+        return Err("passwords do not match");
+    }
+    if new.len() < 8 {
+        return Err("password must be at least 8 characters");
+    }
+    if new.len() > MAX_PASSWORD_BYTES {
+        return Err("password must be at most 72 bytes");
+    }
+    if new == current {
+        return Err("the new password is the same as the current one");
+    }
+    Ok(())
+}
+
+/// Why a password change was refused. Every variant but `Internal` is the
+/// caller's to fix; `api.rs` maps them onto status codes.
+#[derive(Debug)]
+pub enum ChangePasswordError {
+    /// The credential comes from `VELOX_ADMIN_PASSWORD` (or nothing is set up):
+    /// it lives in the install's environment, not in a Secret this process
+    /// owns, so it is changed there.
+    NotManaged,
+    /// The current password (or the session's user) does not match.
+    WrongCurrent,
+    Invalid(&'static str),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for ChangePasswordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotManaged => f.write_str(
+                "the admin password is set by VELOX_ADMIN_PASSWORD in the installation's \
+                 environment; change it there",
+            ),
+            Self::WrongCurrent => f.write_str("the current password is incorrect"),
+            Self::Invalid(why) => f.write_str(why),
+            Self::Internal(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+/// Change the managed admin password.
+///
+/// The session secret is rotated in the same write: every session signed with
+/// the old one ends, so a password changed because it leaked also cuts off
+/// whoever was using it. The caller mints a fresh cookie with the new secret.
+/// Another replica trusts its cached credential for up to `RECHECK_MS`. The
+/// ADR-060 profile pseudonyms derive from this secret and change with it, as
+/// the profile schema doc already states for a rotation.
+pub async fn change_password(
+    user: &str,
+    current: &str,
+    new: &str,
+    confirm: &str,
+) -> std::result::Result<(), ChangePasswordError> {
+    // Read the Secret itself, not the cache: a change verified against a hash
+    // another replica already replaced would overwrite that change.
+    let state = probe().await.map_err(ChangePasswordError::Internal)?;
+    let AuthState::Managed {
+        user: owner, hash, ..
+    } = state
+    else {
+        return Err(ChangePasswordError::NotManaged);
+    };
+    let user_ok = constant_eq(user.as_bytes(), owner.as_bytes());
+    if !(user_ok && bcrypt::verify(current, &hash).unwrap_or(false)) {
+        return Err(ChangePasswordError::WrongCurrent);
+    }
+    validate_new_password(current, new, confirm).map_err(ChangePasswordError::Invalid)?;
+    let hash = bcrypt::hash(new, bcrypt::DEFAULT_COST)
+        .context("hashing password")
+        .map_err(ChangePasswordError::Internal)?;
+    let session_secret = random_hex(32).map_err(ChangePasswordError::Internal)?;
+    write_credentials(&owner, hash, session_secret)
+        .await
+        .map_err(ChangePasswordError::Internal)
 }
 
 fn now() -> u64 {
@@ -636,5 +734,33 @@ mod tests {
         assert_eq!(login_redirect("/a.b"), "/login");
         assert_eq!(login_redirect("/a b"), "/login");
         assert_eq!(login_redirect(&format!("/{}", "x".repeat(300))), "/login");
+    }
+
+    #[test]
+    fn new_password_rules() {
+        use super::validate_new_password as v;
+        assert!(
+            v("old-pass1", "short", "short").is_err(),
+            "below the /setup minimum"
+        );
+        assert!(
+            v("old-pass1", "new-pass-1", "new-pass-2").is_err(),
+            "confirm must match"
+        );
+        let long = "a".repeat(73);
+        assert!(
+            v("old-pass1", &long, &long).is_err(),
+            "bcrypt truncates past 72 bytes"
+        );
+        assert!(
+            v("old-pass1", "old-pass1", "old-pass1").is_err(),
+            "unchanged is not a change"
+        );
+        assert!(v("old-pass1", "new-pass-1", "new-pass-1").is_ok());
+        let max = "b".repeat(72);
+        assert!(
+            v("old-pass1", &max, &max).is_ok(),
+            "72 bytes is the bcrypt limit, inclusive"
+        );
     }
 }
