@@ -1,0 +1,85 @@
+# ADR-077 — Deployment topology: data tiers and dedicated node pools
+
+**Status:** proposed
+**Date:** 2026-12-18
+
+## Context
+
+A deployment has had exactly one OpenSearch node pool since the start: component
+`nodes`, roles `cluster_manager`, `data`, `ingest`, three replicas by default
+(ADR-016). `k8s.rs` rendered it as a literal and a dozen places read it back as
+`spec.nodePools[0]`: the edit form's sizing, the disk-resize guard, the restart
+stamp, the node count every screen shows, and the pod lookups that diagnose and
+remediate a stuck node (they matched the prefix `<name>-nodes-`).
+
+Operators asked for what Elastic Cloud Enterprise offers: hot/warm/cold data tiers
+with a lifecycle, and dedicated master, machine-learning, coordinating and
+Dashboards capacity — at create, and changed later on a live deployment, which they
+called strategic for administration.
+
+What the OpenSearch operator (3.0.0, the vendored one) does with pool changes
+bounds the design:
+
+- A new pool is a new StatefulSet `<name>-<component>`; its nodes join through
+  `<name>-discovery`.
+- A pool removed from the spec is drained one node at a time once every remaining
+  pool is ready — an allocation exclusion, a wait for zero shards, a voting-config
+  exclusion for masters — which needs `confMgmt.smartScaler: true` (velox sets it,
+  #161). The removed pool's PVCs are left behind.
+- A change of roles, `additionalConfig` or resources is a new pod template; the
+  StatefulSets are `OnDelete` and the operator's rolling restart takes one pod at a
+  time, non-masters first, and a master only while `ready > (total+1)/2`.
+- OpenSearch refuses to start a node without the `data` role that still holds shards.
+
+## Decision
+
+1. **The pool set is a type** (`src/topology.rs`, pure): `PoolKind` is one of `nodes`
+   (hot), `warm`, `cold`, `masters`, `ml`, `coord`; Dashboards stays
+   `spec.dashboards`. `Topology` parses the pools off a CR, renders them back in a
+   fixed order, and `pool_of_pod` says which pool a pod is in by its whole name
+   (`<deployment>-<component>-<ordinal>`), so a neighbour deployment's pods never
+   match.
+2. **`nodes` is the hot / default data pool, forever.** Every existing deployment
+   has it; renaming it would be a new StatefulSet and a full data move. A
+   one-`nodes`-pool topology with the three legacy roles is the legacy topology, and
+   renders exactly what it rendered before this ADR.
+3. **A save restates every pool and edits only the hot one.** `create_cluster` is
+   also the save path and server-side applies the manifest whole; `nodePools` is
+   atomic, so a pool the save leaves out is drained and deleted. The form's sizing
+   edits the hot pool; the others, their roles, and every pool's restart stamp are
+   carried as read. A pool whose component this console does not know refuses the
+   save with its name instead of being pruned.
+4. **Every count is over every pool.** Desired nodes is the sum of the spec's
+   replicas; ready and updated are summed over each pool's StatefulSet (one not
+   created yet counts zero). The edit form still shows the hot pool's size.
+5. **Tiers** (the `observability` and `security` purposes only; `search` has no
+   retention, ADR-028): `node.attr.temp` = `hot` / `warm` / `cold` on the pools, and
+   an ISM policy hot (rollover) → warm at the hot days → cold at hot + warm days →
+   **delete** at hot + warm + cold days, which replaces the ADR-062 retention value
+   for a tiered deployment. Defaults 3 / 7 / 14 days. RAM:disk per tier, default /
+   maximum: hot 1:16 / 1:32, warm 1:128 / 1:256, cold 1:512 / 1:1500. CPU follows
+   memory: 1 vCPU per 4 GB on hot, masters and coordinating, per 8 GB on warm, per
+   16 GB on cold, per 2 GB on ML and Dashboards; limit = 2 × request, floor 500m.
+6. **Masters:** above 5 OpenSearch data nodes a deployment always has 3 dedicated
+   masters; at 5 or fewer `cluster_manager` stays on the `nodes` pool. Never 2 —
+   the restart guard above lets the second restart drop quorum.
+7. **Day-2 changes are intents on the CR** (ADR-052's shape), walked by a pure
+   planner only while the deployment is settled (ADR-050), one at a time, each with
+   the cheapest safe mechanism: an in-place rolling restart for what OpenSearch
+   tolerates (adding a role, removing `cluster_manager` from a data node, adding
+   `node.attr.temp`), a new pool plus the operator's drain whenever data must leave
+   a pool, and allocation moves by index setting so that drain finds the pool empty.
+   Never remove `data` from a pool in place.
+
+## Consequences
+
+- Delivered in six PRs: the admin password (unrelated, same design); this model with
+  no behaviour change; the wizard's tiers; the wizard's dedicated pools and the
+  masters rule; day-2 resize and add/remove of ML / coordinating / Dashboards; then,
+  after a live k3s spike of the voting-exclusion path, day-2 tiers and masters.
+- Removing a pool leaves its PVCs; the day-2 planner owns their cleanup.
+- A hand-edited CR with a pool this console does not model can no longer be saved
+  from the console until that pool is removed or renamed — chosen over silently
+  deleting its nodes.
+- The capacity planner's per-preset arithmetic (ADR-016's three nodes) stays as it is
+  until the wizard offers pools; it then sums the pools.

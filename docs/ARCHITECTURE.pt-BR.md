@@ -57,6 +57,7 @@ raciocinar sobre o formato do protocolo sem arrastar o kube-rs junto.
 | `otel_stack.rs` | A stack de coleta OpenTelemetry (segunda opção aditiva ao lado das receitas) |
 | `capacity.rs`, `profiles.rs`, `metrics.rs`, `telemetry.rs`, `discovery.rs` | Dimensionamento, capacidade do cluster, amostragem de saúde, descoberta de telemetria existente |
 | `snapshot.rs`, `upgrade.rs`, `activity.rs`, `provisioning.rs`, `version_feed.rs` | Dia 2: snapshots, upgrades de versão, "já estabilizou?", trabalho de provisionamento adiado |
+| `topology.rs` | Os node pools de um deployment como um conjunto tipado (ADR-077): lê `spec.nodePools`, renderiza de volta, diz a que pool um pod pertence; um save preserva todo pool que não edita |
 | `access.rs` | Como usuários alcançam dashboards (port-forward vs. ingress), lido de um ConfigMap |
 | `bin/velox.rs` | A CLI de operador `velox` (`velox init`) |
 

@@ -158,6 +158,12 @@ pub mod snapshot;
 #[cfg(feature = "ssr")]
 pub mod provisioning;
 
+// ADR-077: a deployment's OpenSearch node pools as a typed set — parse them off
+// the CR, render them back, tell which pool a pod is in. Pure; `k8s.rs` owns
+// the writes, and a save carries every pool it does not edit.
+#[cfg(feature = "ssr")]
+pub mod topology;
+
 // ADR-048 rev. 2: the hourly upstream version check that turns into the
 // "Upgrade v3.8.0" tag on a deployment. Suggestion only — the pre-flight and
 // the catalog rules are unchanged.
