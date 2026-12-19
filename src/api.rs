@@ -903,6 +903,9 @@ mod server {
         /// The OTel stack's own policies, one row each, when the stack is
         /// installed; empty otherwise. They follow `days` too.
         pub otel: Vec<OtelRetention>,
+        /// A tiered deployment's lifecycle (ADR-077 amendment 1); `days` is
+        /// then its total, and there is no default to reset to.
+        pub tiers: Option<crate::tiers::Lifecycle>,
     }
 
     /// One of the OTel stack's ISM policies (ADR-062 §6). In a status,
@@ -3194,6 +3197,25 @@ mod server {
         Ok(StatusCode::OK)
     }
 
+    /// The "apply default to existing deployments" outcome for a tiered
+    /// deployment: skipped as `tiered`, before any other rule.
+    pub fn retention_action_for(tiered: bool) -> Option<&'static str> {
+        tiered.then_some("tiered")
+    }
+
+    /// "Reset to default" on a tiered deployment is refused: it would write a
+    /// flat policy over the tiered one.
+    pub fn reset_gate_for_tiers(tiered: bool) -> Result<(), String> {
+        if tiered {
+            return Err(
+                "this deployment's lifecycle comes from its data tiers; it has \
+                        no default to reset to"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// The admin's explicit "apply the default to existing deployments".
     /// Sequential and reported per deployment. It moves only deployments that
     /// inherit the default: a value chosen for a deployment (`override`) and a
@@ -3231,6 +3253,12 @@ mod server {
                     cr.source.as_deref(),
                     &defaults,
                 );
+                // A tiered deployment's lifecycle is its own (ADR-077
+                // amendment 1): a flat default written over it would undo the
+                // tiers. Skipped before anything else is asked.
+                if let Some(skip) = retention_action_for(cr.tiers.is_some()) {
+                    return Ok((skip, own, Vec::new()));
+                }
                 // Asked only when it matters: an override skips without a
                 // write, whatever the deployment is doing.
                 let settled = source == crate::retention::Source::Default
@@ -3238,9 +3266,13 @@ mod server {
                 if let Some(skip) = crate::retention::apply_skip(source, settled) {
                     return Ok((skip, own, Vec::new()));
                 }
-                let outcome =
-                    crate::profiles::ensure_retention(&dep, days, cr.stamp.as_deref(), false)
-                        .await?;
+                let outcome = crate::profiles::ensure_retention(
+                    &dep,
+                    crate::profiles::Lifecycle::Flat(days),
+                    cr.stamp.as_deref(),
+                    false,
+                )
+                .await?;
                 // The stack's policies follow the same value, each skipped on
                 // its own if someone customized it (ADR-062 §6).
                 let otel = if cr.otel_stack {
@@ -3328,7 +3360,9 @@ mod server {
         let (state, detail) = if days.is_none() {
             ("none".to_string(), String::new())
         } else {
-            match crate::profiles::retention_state(dep, cr.stamp.as_deref()).await {
+            match crate::profiles::retention_state(dep, cr.stamp.as_deref(), cr.tiers.is_some())
+                .await
+            {
                 Ok(s) => (s.to_string(), String::new()),
                 Err(e) => ("unreachable".to_string(), format!("{e:#}")),
             }
@@ -3356,7 +3390,10 @@ mod server {
         Ok(RetentionStatus {
             purpose: cr.purpose,
             days,
-            default_days,
+            // A tiered deployment has no default to reset to: its lifecycle
+            // is its own (ADR-077 amendment 1).
+            default_days: default_days.filter(|_| cr.tiers.is_none()),
+            tiers: cr.tiers.as_deref().and_then(crate::tiers::Lifecycle::parse),
             source: source.to_string(),
             state,
             detail,
@@ -3375,6 +3412,7 @@ mod server {
         let cr = crate::k8s::retention_of(&dep)
             .await
             .map_err(ApiError::internal)?;
+        reset_gate_for_tiers(cr.tiers.is_some()).map_err(ApiError::bad_request)?;
         let days = crate::retention::get()
             .await
             .map_err(ApiError::internal)?
@@ -3391,9 +3429,14 @@ mod server {
                 .await
                 .map_err(ApiError::internal)?,
         )?;
-        crate::profiles::ensure_retention(&dep, days, cr.stamp.as_deref(), true)
-            .await
-            .map_err(ApiError::internal)?;
+        crate::profiles::ensure_retention(
+            &dep,
+            crate::profiles::Lifecycle::Flat(days),
+            cr.stamp.as_deref(),
+            true,
+        )
+        .await
+        .map_err(ApiError::internal)?;
         // The stack's policies too: "restore default" is the one path that
         // overwrites them when customized, as it does `velox-retention`.
         let otel = if cr.otel_stack {
@@ -4034,6 +4077,19 @@ mod server {
                 tiered_save_rule("observability", "observability", false),
                 Ok(false)
             );
+        }
+
+        #[test]
+        fn apply_default_skips_a_tiered_deployment() {
+            assert_eq!(retention_action_for(true), Some("tiered"));
+            assert_eq!(retention_action_for(false), None);
+        }
+
+        #[test]
+        fn reset_refuses_a_tiered_deployment() {
+            let e = reset_gate_for_tiers(true).unwrap_err();
+            assert!(e.contains("data tiers"), "{e}");
+            assert!(reset_gate_for_tiers(false).is_ok());
         }
 
         #[test]

@@ -173,6 +173,38 @@ pub fn disk_check(t: Tier, memory: &str, disk: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Pin an index template's indices to the hot tier (sets
+/// `template.settings."index.routing.allocation.require.temp"`). For the
+/// composable templates velox writes on a tiered deployment: a composable
+/// template that matches an index shadows every legacy one, the catch-all
+/// hot template included, so each must carry the requirement itself.
+pub fn pin_hot(template: &mut serde_json::Value) {
+    let Some(obj) = template.as_object_mut() else {
+        return;
+    };
+    let tpl = obj
+        .entry("template")
+        .or_insert_with(|| serde_json::json!({}));
+    if !tpl.is_object() {
+        *tpl = serde_json::json!({});
+    }
+    let settings = tpl
+        .as_object_mut()
+        .expect("just made an object")
+        .entry("settings")
+        .or_insert_with(|| serde_json::json!({}));
+    if !settings.is_object() {
+        *settings = serde_json::json!({});
+    }
+    settings
+        .as_object_mut()
+        .expect("just made an object")
+        .insert(
+            "index.routing.allocation.require.temp".into(),
+            serde_json::json!(Tier::Hot.name()),
+        );
+}
+
 /// The CR annotation that marks a deployment as tiered and carries its
 /// lifecycle (ADR-041/062 pattern: the intent lives on the CR, never in
 /// memory). Its total is also stamped as the deployment's retention.
@@ -428,5 +460,25 @@ mod tests {
         assert_eq!(min_nodes(Tier::Hot), 3);
         assert_eq!(min_nodes(Tier::Warm), 2);
         assert_eq!(min_nodes(Tier::Cold), 2);
+    }
+
+    #[test]
+    fn pin_hot_adds_the_requirement_and_keeps_other_settings() {
+        let mut t = serde_json::json!({
+            "index_patterns": ["veloxagent-nginx-logs-v1*"],
+            "template": { "settings": { "number_of_shards": 1 } }
+        });
+        pin_hot(&mut t);
+        assert_eq!(t["template"]["settings"]["number_of_shards"], 1);
+        assert_eq!(
+            t["template"]["settings"]["index.routing.allocation.require.temp"],
+            "hot"
+        );
+        let mut bare = serde_json::json!({ "index_patterns": ["x-*"] });
+        pin_hot(&mut bare);
+        assert_eq!(
+            bare["template"]["settings"]["index.routing.allocation.require.temp"],
+            "hot"
+        );
     }
 }

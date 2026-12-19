@@ -6222,6 +6222,18 @@ pub async fn retention_of(dep: &Deployment) -> Result<RetentionOnCr> {
     ))
 }
 
+/// Whether the deployment was created with data tiers (ADR-077 amendment 1),
+/// for the writers of composable index templates, which must pin their
+/// indices to the hot tier themselves ([`crate::tiers::pin_hot`]). A failed
+/// read answers "not tiered": the template is then written unpinned, and the
+/// next profile apply's hot sweep moves its indices.
+pub async fn is_tiered(dep: &Deployment) -> bool {
+    retention_of(dep)
+        .await
+        .map(|r| r.tiers.is_some())
+        .unwrap_or(false)
+}
+
 /// Write the ADR-062 annotations — `Some` values only, as a JSON merge patch
 /// on those keys, like the provisioning record: it cannot touch the spec.
 pub async fn set_retention(
@@ -6489,6 +6501,7 @@ async fn run_deferred_provisioning(dep: Deployment, mut snapshot: Option<Snapsho
                         purpose,
                         state.retention.value.as_deref(),
                         state.retention.stamp.as_deref(),
+                        state.retention.tiers.as_deref(),
                     )
                     .await
                 }
@@ -6790,9 +6803,14 @@ pub async fn upgrade_cluster(
                     // The upgrade must not change what the deployment IS:
                     // re-assert the purpose profile rather than regenerate it.
                     let r = retention_of(&n).await.unwrap_or_default();
-                    if let Err(e) =
-                        crate::profiles::apply(&n, &purpose, r.value.as_deref(), r.stamp.as_deref())
-                            .await
+                    if let Err(e) = crate::profiles::apply(
+                        &n,
+                        &purpose,
+                        r.value.as_deref(),
+                        r.stamp.as_deref(),
+                        r.tiers.as_deref(),
+                    )
+                    .await
                     {
                         tracing::error!("re-asserting profile '{purpose}' on {n}: {e:#}");
                     }
