@@ -1071,6 +1071,16 @@ pub async fn create_cluster(
     // was already bounds-checked by the day-2 guards above; preset values are
     // in range by construction (asserted in tests).
     let mem = ov.memory.unwrap_or_else(|| s.mem.to_string());
+    // A tiered deployment's hot pool keeps its tier rules on a save too
+    // (ADR-077 amendment 1): the edit form does not know them.
+    let tiered_save = existing.is_some()
+        && existing
+            .as_ref()
+            .and_then(|o| o.metadata.annotations.as_ref())
+            .is_some_and(|a| a.contains_key(crate::tiers::ANNOTATION));
+    if tiered_save {
+        crate::tiers::hot_save_check(replicas, &mem, &disk).map_err(anyhow::Error::msg)?;
+    }
 
     // ADR-048 invariant 1 — NO implicit version change, ever. This function is
     // also the save path for an existing deployment (`POST /api/save_cluster`),
@@ -1201,14 +1211,20 @@ pub async fn create_cluster(
     // A tiered deployment's hot pool keeps the CPU it was created with (from
     // its memory, ADR-077 amendment 1): the size preset is all the form knows,
     // and restating it would restart every hot node on a no-change save.
+    // A memory change re-derives it from the new memory instead.
     let keep_cpu = carried(crate::tiers::ANNOTATION).is_some();
     let topology = match (existing_topology, &new_tiers) {
-        (Some(t), _) => t.with_hot(
-            replicas,
-            &disk,
-            &mem,
-            (!keep_cpu).then_some((s.cpu_req, s.cpu_lim)),
-        ),
+        (Some(t), _) => {
+            let tier_cpu = keep_cpu
+                .then(|| crate::tiers::hot_cpu_on_save(&t.hot().memory, &mem))
+                .flatten();
+            let cpu = match (&tier_cpu, keep_cpu) {
+                (Some((r, l)), _) => Some((r.as_str(), l.as_str())),
+                (None, true) => None,
+                (None, false) => Some((s.cpu_req, s.cpu_lim)),
+            };
+            t.with_hot(replicas, &disk, &mem, cpu)
+        }
         (None, Some(([hot, warm, cold], _))) => crate::topology::Topology::tiered(hot, warm, cold),
         (None, None) => {
             crate::topology::Topology::legacy(replicas, &disk, &mem, s.cpu_req, s.cpu_lim)

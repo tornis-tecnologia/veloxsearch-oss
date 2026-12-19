@@ -1293,11 +1293,6 @@ mod server {
         }
     }
 
-    /// Turn the wizard's free-form override fields into typed `CreateOverrides`.
-    ///
-    /// A non-empty `nodes` that isn't a number is a REFUSAL, not a fallback
-    /// (#52): silently dropping it would reset an edited deployment's node
-    /// count back to its preset — a change the user never asked for.
     /// Check a tiered create against the tier rules (`tiers`), before
     /// anything is written (#52), and turn it into the topology's sizes. Every
     /// message names the tier: the wizard shows it next to that row.
@@ -1370,6 +1365,11 @@ mod server {
         Ok(!tiered && before_purpose != purpose)
     }
 
+    /// Turn the wizard's free-form override fields into typed `CreateOverrides`.
+    ///
+    /// A non-empty `nodes` that isn't a number is a REFUSAL, not a fallback
+    /// (#52): silently dropping it would reset an edited deployment's node
+    /// count back to its preset — a change the user never asked for.
     pub fn parse_overrides(
         nodes: String,
         memory: String,
@@ -2319,15 +2319,15 @@ mod server {
 
     // ───────────────────────── handlers: sizing (ADR-016) ──────────────
 
-    /// The preset sizing tiers, resolved from `k8s::sizing()` (the single
-    /// source). No args → GET. The wizard renders its size cards from this
-    /// instead of a hardcoded list.
     /// Every number the wizard needs to propose and check data tiers the way
     /// `parse_tiers` will (ADR-077 amendment 1). Static, like the presets.
     async fn tier_defaults() -> Json<crate::tiers::Defaults> {
         Json(crate::tiers::defaults())
     }
 
+    /// The preset sizing tiers, resolved from `k8s::sizing()` (the single
+    /// source). No args → GET. The wizard renders its size cards from this
+    /// instead of a hardcoded list.
     async fn sizing_presets() -> Json<Vec<crate::k8s::SizingProfile>> {
         Json(crate::k8s::sizing_presets())
     }

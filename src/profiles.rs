@@ -150,6 +150,7 @@ pub fn lifecycle_of(tiers: Option<&str>, days: u32) -> Lifecycle {
     }
 }
 
+#[cfg(test)]
 use crate::retention::delete_age;
 pub use crate::retention::RetentionOutcome;
 
@@ -262,13 +263,15 @@ fn hot_template() -> serde_json::Value {
 /// From a flat `GET _all/_settings/index.uuid,…require.temp` response: the
 /// indices with no tier requirement, which the shard balancer would spread
 /// over warm and cold nodes (it equalises shard counts, and those nodes are
-/// the emptiest). Dot-prefixed system indices are left to OpenSearch.
+/// the emptiest). Dot-prefixed system indices are left to OpenSearch — except
+/// `.ds-*`, a data stream's backing indices, which is where the Mesh's
+/// (Spec 2.0) data lives.
 fn untiered_indices(settings: &serde_json::Value) -> Vec<String> {
     let mut out: Vec<String> = settings
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(name, _)| !name.starts_with('.'))
+        .filter(|(name, _)| !name.starts_with('.') || name.starts_with(".ds-"))
         .filter(|(_, v)| {
             v["settings"]["index.routing.allocation.require.temp"]
                 .as_str()
@@ -300,7 +303,7 @@ async fn ensure_hot_placement(deployment: &Deployment) -> Result<()> {
 
     let settings: serde_json::Value = match c
         .get(format!(
-            "{base}/_all/_settings/index.uuid,index.routing.allocation.require.temp?flat_settings=true"
+            "{base}/_all/_settings/index.uuid,index.routing.allocation.require.temp?flat_settings=true&expand_wildcards=all"
         ))
         .basic_auth(&u, Some(&p))
         .send()
@@ -1078,9 +1081,17 @@ mod tests {
             "logs-a": { "settings": { "index.uuid": "u1" } },
             "logs-b": { "settings": { "index.uuid": "u2", "index.routing.allocation.require.temp": "warm" } },
             ".kibana_1": { "settings": { "index.uuid": "u3" } },
-            "logs-c": { "settings": { "index.uuid": "u4", "index.routing.allocation.require.temp": "hot" } }
+            "logs-c": { "settings": { "index.uuid": "u4", "index.routing.allocation.require.temp": "hot" } },
+            ".ds-logs-nginx.access-default-000001": { "settings": { "index.uuid": "u5" } },
+            ".opendistro-job-scheduler-lock": { "settings": { "index.uuid": "u6" } },
+            ".plugins-ml-config": { "settings": { "index.uuid": "u7" } }
         });
-        assert_eq!(untiered_indices(&settings), ["logs-a"]);
+        // Review finding: a Mesh data stream's backing indices are `.ds-*`;
+        // skipping every leading dot left them where the balancer put them.
+        assert_eq!(
+            untiered_indices(&settings),
+            [".ds-logs-nginx.access-default-000001", "logs-a"]
+        );
         assert!(untiered_indices(&serde_json::json!({})).is_empty());
     }
 

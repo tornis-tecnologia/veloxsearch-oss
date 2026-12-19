@@ -117,13 +117,17 @@ What decision 5 and 6 became in code, and the rules the implementation had to ad
    a warm or cold one. Three mechanisms, all idempotent: a catch-all legacy
    template `velox-tier-hot` (`*`, order 0) for every index no composable template
    claims; a sweep, at every profile apply, that requires `temp: hot` on every
-   non-system index that has no tier yet; and `tiers::pin_hot` on the composable
-   templates velox writes itself on a tiered deployment (integration packages,
-   the `velox-metrics-<deployment>` series), since a matching composable template
-   shadows every legacy one.
+   index that has no tier yet (system indices excepted, data-stream backing
+   indices `.ds-*` included); and `tiers::pin_hot` on the composable templates
+   velox writes itself on a tiered deployment (integration packages, the Mesh's
+   Spec 2.0 data-stream templates, the `velox-metrics-<deployment>` series),
+   since a matching composable template shadows every legacy one.
 6. **A save keeps a tiered deployment's tiers.** The hot pool keeps the CPU it was
    created with (`Topology::with_hot(.., None)`): the size preset the edit form
-   sends would otherwise rewrite it and restart every hot node. A purpose change
+   sends would otherwise rewrite it and restart every hot node. A save that
+   changes the hot memory re-derives the CPU from it, and a save keeps the hot
+   tier's rules (at least 3 nodes, at most 1:32). The edit form sends the hot
+   pool's own node count, never the sum of every pool. A purpose change
    to `search` is refused; observability ↔ security keeps the lifecycle rather
    than resetting the retention to the purpose's default.
 7. **The retention actions leave a tiered deployment alone.** "Apply the default to
@@ -131,8 +135,7 @@ What decision 5 and 6 became in code, and the rules the implementation had to ad
    refused — either would write a flat policy over the tiered one. The retention
    status reports the lifecycle and no default to reset to.
 8. **Not in this amendment (follow-ups):** the OTel stack's own policies stay flat
-   (hot until deleted at the total); templates the Mesh / Spec 2.0 backend writes
-   are not pinned, and their indices are only moved by the sweep at the next
-   profile apply (a periodic sweep would close that); the tier days cannot be
-   edited after create.
+   (hot until deleted at the total); the sweep runs at profile apply only, so an
+   index created by a path velox does not pin waits for the next one (a periodic
+   sweep would close that); the tier days cannot be edited after create.
 

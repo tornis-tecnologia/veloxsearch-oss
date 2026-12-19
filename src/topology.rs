@@ -155,6 +155,8 @@ impl Eq for Pool {}
 
 impl Pool {
     /// A pool this console is creating: nothing read off a CR to carry.
+    // One argument per field the model names; a builder would only rename them.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         kind: PoolKind,
         replicas: u32,

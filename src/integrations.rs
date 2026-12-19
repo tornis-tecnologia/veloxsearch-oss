@@ -478,6 +478,10 @@ pub async fn install_backend_v2(
     let (u, p) = crate::k8s::admin_creds(deployment).await;
     let base = crate::recipes::os_base(deployment);
     let c = crate::recipes::http()?;
+    // ADR-077 amendment 1: each composable template shadows the catch-all
+    // hot template, so on a tiered deployment it pins its data stream to the
+    // hot tier itself — else its backing indices land on the emptiest node.
+    let tiered = crate::k8s::is_tiered(deployment).await;
     let what = |k: &Kind, id: &str| {
         format!(
             "{k:?} {id} ({}@{})",
@@ -545,10 +549,18 @@ pub async fn install_backend_v2(
             }
             _ => {}
         }
+        let body = match &o.kind {
+            Kind::IndexTemplate if tiered => {
+                let mut b = o.body.clone();
+                crate::tiers::pin_hot(&mut b);
+                std::borrow::Cow::Owned(b)
+            }
+            _ => std::borrow::Cow::Borrowed(&o.body),
+        };
         let res = c
             .put(&url)
             .basic_auth(&u, Some(&p))
-            .json(&o.body)
+            .json(body.as_ref())
             .send()
             .await
             .with_context(|| format!("writing {}", what(&o.kind, &o.id)))?;

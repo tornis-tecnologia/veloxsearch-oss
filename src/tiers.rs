@@ -111,7 +111,7 @@ const MIN_CPU_MILLIS: u64 = 500;
 /// Millicores as a Kubernetes quantity: whole cores as `"N"` (what the size
 /// presets write), else `"Nm"`.
 fn cpu_quantity(millis: u64) -> String {
-    if millis % 1000 == 0 {
+    if millis.is_multiple_of(1000) {
         (millis / 1000).to_string()
     } else {
         format!("{millis}m")
@@ -203,6 +203,31 @@ pub fn pin_hot(template: &mut serde_json::Value) {
             "index.routing.allocation.require.temp".into(),
             serde_json::json!(Tier::Hot.name()),
         );
+}
+
+/// The CPU a save writes on a tiered deployment's hot pool: `None` (keep it
+/// as read) unless the memory changed, then the CPU that memory derives —
+/// the form has no CPU field, and a hot pool resized from 2Gi to 32Gi must
+/// not keep 500m.
+pub fn hot_cpu_on_save(current_memory: &str, memory: &str) -> Option<(String, String)> {
+    if current_memory.trim() == memory.trim() {
+        return None;
+    }
+    cpu_for(PoolKind::Hot, memory)
+}
+
+/// The tier rules a save must keep on a tiered deployment's hot pool: its
+/// minimum nodes and its RAM:disk maximum (the create checked them; the edit
+/// form does not know them).
+pub fn hot_save_check(replicas: u32, memory: &str, disk: &str) -> Result<(), String> {
+    let min = min_nodes(Tier::Hot);
+    if replicas < min {
+        return Err(format!(
+            "hot tier: at least {min} nodes, so every index keeps a replica on a second \
+             node of the tier"
+        ));
+    }
+    disk_check(Tier::Hot, memory, disk)
 }
 
 /// The CR annotation that marks a deployment as tiered and carries its
@@ -480,5 +505,27 @@ mod tests {
             bare["template"]["settings"]["index.routing.allocation.require.temp"],
             "hot"
         );
+    }
+
+    /// Review finding: a save that changes a tiered hot pool's memory must
+    /// re-derive its CPU; one that does not must keep it as read.
+    #[test]
+    fn a_tiered_hot_save_re_derives_cpu_only_when_memory_changes() {
+        assert_eq!(hot_cpu_on_save("2Gi", "2Gi"), None);
+        assert_eq!(
+            hot_cpu_on_save("2Gi", "32Gi"),
+            Some(("8".to_string(), "16".to_string()))
+        );
+    }
+
+    /// Review finding: the save path enforced neither the hot minimum nor
+    /// its RAM:disk maximum on a tiered deployment.
+    #[test]
+    fn a_tiered_hot_save_keeps_the_tier_rules() {
+        assert!(hot_save_check(3, "1Gi", "32Gi").is_ok());
+        let e = hot_save_check(2, "1Gi", "4Gi").unwrap_err();
+        assert!(e.contains('3'), "{e}");
+        let e = hot_save_check(3, "1Gi", "33Gi").unwrap_err();
+        assert!(e.contains("1:32"), "{e}");
     }
 }
