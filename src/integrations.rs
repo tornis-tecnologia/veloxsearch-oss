@@ -593,16 +593,16 @@ pub async fn install_backend_v2(
             ));
             let dep = deployment.clone();
             tokio::spawn(async move {
-                let mut objs = saved_objects;
-                let outcome = retry_with_delays(&DASHBOARDS_RETRY, || async {
-                    push_saved_objects(&dep, &mut objs).await
+                let (dep_ref, objs) = (&dep, &saved_objects);
+                let outcome = retry_with_delays(&DASHBOARDS_RETRY, || async move {
+                    let mut o = objs.clone();
+                    push_saved_objects(dep_ref, &mut o).await
                 })
                 .await;
                 match outcome {
-                    Some(n) => tracing::info!(
-                        "dashboards for {} installed on retry {n}",
-                        dep.name()
-                    ),
+                    Some(n) => {
+                        tracing::info!("dashboards for {} installed on retry {n}", dep.name())
+                    }
                     None => tracing::error!(
                         "dashboards for {} still not installed after {} retries",
                         dep.name(),
@@ -692,7 +692,9 @@ pub(crate) fn bulk_create_failures(status: u16, body: &str) -> Vec<String> {
                 out.push(format!(
                     "{}: {}",
                     o.get("id").and_then(|i| i.as_str()).unwrap_or("?"),
-                    e.get("message").and_then(|m| m.as_str()).unwrap_or("rejected")
+                    e.get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("rejected")
                 ));
             }
         }
@@ -780,7 +782,7 @@ fn set_pattern_fields(o: &mut serde_json::Value, fields: &[serde_json::Value]) {
 pub async fn teardown_backend_v2(
     deployment: &Deployment,
     backend: &velox_policy::backend2::Backend,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     use velox_policy::backend2::Kind;
     let (u, p) = crate::k8s::admin_creds(deployment).await;
     let base = crate::recipes::os_base(deployment);
@@ -816,50 +818,6 @@ pub async fn teardown_backend_v2(
 }
 
 #[cfg(test)]
-    #[test]
-    fn bulk_create_clean_200_has_no_failures() {
-        let b = r#"{"saved_objects":[{"id":"a","type":"index-pattern"}]}"#;
-        assert!(bulk_create_failures(200, b).is_empty());
-    }
-
-    #[test]
-    fn bulk_create_200_with_per_object_errors_is_reported() {
-        let b = r#"{"saved_objects":[{"id":"a"},{"id":"b","error":{"message":"conflict","statusCode":409}},{"id":"c","error":{}}]}"#;
-        assert_eq!(bulk_create_failures(200, b), vec!["b: conflict", "c: rejected"]);
-    }
-
-    #[test]
-    fn bulk_create_500_is_reported_even_without_json() {
-        let f = bulk_create_failures(500, "upstream down");
-        assert_eq!(f, vec!["HTTP 500: upstream down"]);
-        assert_eq!(bulk_create_failures(503, "").len(), 1);
-    }
-
-    #[test]
-    fn retry_stops_at_first_success_and_gives_up_after_the_last() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let zero = [std::time::Duration::ZERO; 4];
-        let calls = std::cell::Cell::new(0usize);
-        let ok_on_third = rt.block_on(retry_with_delays(&zero, || {
-            calls.set(calls.get() + 1);
-            let n = calls.get();
-            async move {
-                if n < 3 {
-                    vec!["down".to_string()]
-                } else {
-                    vec![]
-                }
-            }
-        }));
-        assert_eq!(ok_on_third, Some(3));
-        assert_eq!(calls.get(), 3);
-        let never = rt.block_on(retry_with_delays(&zero, || async { vec!["down".to_string()] }));
-        assert_eq!(never, None);
-    }
-
 mod tests {
 
     /// What an in-cluster collector is configured with: the collector account,
@@ -911,6 +869,55 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn bulk_create_clean_200_has_no_failures() {
+        let b = r#"{"saved_objects":[{"id":"a","type":"index-pattern"}]}"#;
+        assert!(bulk_create_failures(200, b).is_empty());
+    }
+
+    #[test]
+    fn bulk_create_200_with_per_object_errors_is_reported() {
+        let b = r#"{"saved_objects":[{"id":"a"},{"id":"b","error":{"message":"conflict","statusCode":409}},{"id":"c","error":{}}]}"#;
+        assert_eq!(
+            bulk_create_failures(200, b),
+            vec!["b: conflict", "c: rejected"]
+        );
+    }
+
+    #[test]
+    fn bulk_create_500_is_reported_even_without_json() {
+        let f = bulk_create_failures(500, "upstream down");
+        assert_eq!(f, vec!["HTTP 500: upstream down"]);
+        assert_eq!(bulk_create_failures(503, "").len(), 1);
+    }
+
+    #[test]
+    fn retry_stops_at_first_success_and_gives_up_after_the_last() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let zero = [std::time::Duration::ZERO; 4];
+        let calls = std::cell::Cell::new(0usize);
+        let ok_on_third = rt.block_on(retry_with_delays(&zero, || {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move {
+                if n < 3 {
+                    vec!["down".to_string()]
+                } else {
+                    vec![]
+                }
+            }
+        }));
+        assert_eq!(ok_on_third, Some(3));
+        assert_eq!(calls.get(), 3);
+        let never = rt.block_on(retry_with_delays(&zero, || async {
+            vec!["down".to_string()]
+        }));
+        assert_eq!(never, None);
+    }
 
     /// Path to the CANONICAL nginx registry package (#74) — the frozen
     /// extraction of the built-in nginx recipe, kept byte-equivalent to the
