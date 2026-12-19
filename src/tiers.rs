@@ -118,6 +118,35 @@ fn cpu_quantity(millis: u64) -> String {
     }
 }
 
+/// A CPU quantity (`"2"`, `"1.5"`, `"1500m"`) in millicores.
+pub fn parse_cpu_millis(q: &str) -> Option<u64> {
+    let q = q.trim();
+    let millis = match q.strip_suffix('m') {
+        Some(m) => m.parse::<u64>().ok()?,
+        None => {
+            let v: f64 = q.parse().ok()?;
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            (v * 1000.0).round() as u64
+        }
+    };
+    Some(millis)
+}
+
+/// The `(request, limit)` for a CPU request chosen at create: the limit is
+/// twice the request, like the derived one. Refused below the floor.
+pub fn cpu_from_request(request: &str) -> Result<(String, String), String> {
+    let millis = parse_cpu_millis(request)
+        .ok_or_else(|| format!("invalid CPU '{request}': use a quantity like 2 or 1500m"))?;
+    if millis < MIN_CPU_MILLIS {
+        return Err(format!(
+            "CPU {request} is below the {MIN_CPU_MILLIS}m minimum a node needs"
+        ));
+    }
+    Ok((cpu_quantity(millis), cpu_quantity(millis * 2)))
+}
+
 /// The `(request, limit)` CPU a pool of `kind` gets from its memory. `None`
 /// when `memory` is not a quantity (the caller's memory check reports that).
 pub fn cpu_for(kind: PoolKind, memory: &str) -> Option<(String, String)> {

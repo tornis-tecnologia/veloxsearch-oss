@@ -74,6 +74,7 @@ const API = {
   // Presets resolved from the backend's k8s::sizing() (single source of truth);
   // customSizing resolves Advanced inputs (heap = half memory, always 3 nodes).
   sizingPresets: () => call("sizing_presets", null, "GET"), // -> [SizingProfile]
+  tierDefaults: () => call("tier_defaults", null, "GET"), // -> tiers::Defaults (ADR-077 am. 1)
   customSizing: (memory, disk) => call("custom_sizing", { memory, disk }), // -> SizingProfile
   deleteCluster: (name) => call("delete_cluster", { name }),
   // Rolling restart of the nodes and Dashboards, done by the operator one pod
