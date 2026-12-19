@@ -865,6 +865,18 @@ pub async fn save_policy(
     dep: &crate::scope::Deployment,
     tenant_id: Option<&str>,
 ) -> anyhow::Result<u64> {
+    save_policy_warned(draft, dep, tenant_id)
+        .await
+        .map(|(revision, _)| revision)
+}
+
+/// [`save_policy`] plus the non-fatal warnings of the save (a Spec 2.0
+/// backend whose Dashboards objects could not be written yet).
+pub async fn save_policy_warned(
+    draft: &PolicyDraft,
+    dep: &crate::scope::Deployment,
+    tenant_id: Option<&str>,
+) -> anyhow::Result<(u64, Vec<String>)> {
     use anyhow::Context as _;
 
     // The endpoints the draft names, resolved against the deployment's
@@ -1040,7 +1052,7 @@ pub async fn save_policy(
     .await
     .context("handing the collector credential to the Mesh")?;
 
-    Ok(revision)
+    Ok((revision, Vec::new()))
 }
 
 /// The Spec 2.0 save (ADR-074): resolve each activation's version in the
@@ -1054,7 +1066,7 @@ async fn save_policy_v2(
     dep: &crate::scope::Deployment,
     tenant_id: Option<&str>,
     os_endpoint: &OsEndpoint,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<(u64, Vec<String>)> {
     use anyhow::Context as _;
     use velox_integrations::spec2;
     use velox_policy::{backend2, compile2};
@@ -1168,17 +1180,20 @@ async fn save_policy_v2(
             draft.id
         )
     })?;
+    let mut warnings = Vec::new();
     for b in &backends {
-        crate::integrations::install_backend_v2(dep, b)
-            .await
-            .with_context(|| {
-                format!(
-                    "installing the backend of {}@{} on {}",
-                    b.package_id,
-                    b.package_version,
-                    dep.name()
-                )
-            })?;
+        warnings.extend(
+            crate::integrations::install_backend_v2(dep, b)
+                .await
+                .with_context(|| {
+                    format!(
+                        "installing the backend of {}@{} on {}",
+                        b.package_id,
+                        b.package_version,
+                        dep.name()
+                    )
+                })?,
+        );
     }
     if policy_exists {
         let _: serde_json::Value = call_for(dep, "put_policy_secrets", secrets_body.clone())
@@ -1234,7 +1249,7 @@ async fn save_policy_v2(
             .await
             .context("handing the integration secrets to the Mesh")?;
     }
-    Ok(revision)
+    Ok((revision, warnings))
 }
 
 /// POST to the Mesh's console face with the shared service token. Every call

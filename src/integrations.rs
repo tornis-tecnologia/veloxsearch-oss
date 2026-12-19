@@ -154,23 +154,14 @@ async fn install_backend(
     // multitenancy still gets the data, it just lands in Global). When the
     // ADR-049 stack owns the Dashboards, scoping is by workspace instead and
     // there is no tenant to create or name (see `recipes::tenant_scope`).
-    let scope = crate::recipes::tenant_scope(deployment).await;
-    if scope.is_some() {
-        crate::recipes::ensure_tenant(deployment).await;
-    }
     let mut objs = saved_objects_bulk(&saved_objects)?;
-    let dash = crate::recipes::dashboards_base(deployment);
-    attach_pattern_fields(&c, &dash, scope.as_deref(), &u, &p, &mut objs).await;
-    let mut req = c
-        .post(format!(
-            "{dash}/api/saved_objects/_bulk_create?overwrite=true"
-        ))
-        .basic_auth(&u, Some(&p))
-        .header("osd-xsrf", "true");
-    if let Some(t) = &scope {
-        req = req.header("securitytenant", t);
+    let failed = push_saved_objects(deployment, &mut objs).await;
+    if !failed.is_empty() {
+        tracing::warn!(
+            "integration dashboards for {} were not fully installed: {failed:?}",
+            deployment.name()
+        );
     }
-    let _ = req.json(&objs).send().await;
     Ok(renaming)
 }
 
@@ -464,10 +455,15 @@ pub(crate) async fn teardown_os(
 /// Stops at the first failed write: a half-installed backend is reported, and
 /// the save that called this does not store the revision that would make
 /// agents write into it.
+///
+/// The Dashboards objects are the one exception: they are best-effort (the
+/// data lands either way), but a miss is no longer silent. It comes back as
+/// warnings for the save to show, and a bounded background retry writes the
+/// same objects once Dashboards answers.
 pub async fn install_backend_v2(
     deployment: &Deployment,
     backend: &velox_policy::backend2::Backend,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     use velox_policy::backend2::Kind;
     let (u, p) = crate::k8s::admin_creds(deployment).await;
     let base = crate::recipes::os_base(deployment);
@@ -585,25 +581,125 @@ pub async fn install_backend_v2(
     // Index patterns and dashboards into the deployment's Dashboards, the
     // same tenant rule as the 1.x path (best-effort: the data lands either
     // way, and a Dashboards that is restarting must not fail a save).
+    let mut warnings = Vec::new();
     if !saved_objects.is_empty() {
-        let scope = crate::recipes::tenant_scope(deployment).await;
-        if scope.is_some() {
-            crate::recipes::ensure_tenant(deployment).await;
+        let failed = push_saved_objects(deployment, &mut saved_objects).await;
+        if !failed.is_empty() {
+            warnings.push(format!(
+                "dashboards not installed yet for {}@{}: {}",
+                backend.package_id,
+                backend.package_version,
+                failed.join("; ")
+            ));
+            let dep = deployment.clone();
+            tokio::spawn(async move {
+                let (dep_ref, objs) = (&dep, &saved_objects);
+                let outcome = retry_with_delays(&DASHBOARDS_RETRY, || async move {
+                    let mut o = objs.clone();
+                    push_saved_objects(dep_ref, &mut o).await
+                })
+                .await;
+                match outcome {
+                    Some(n) => {
+                        tracing::info!("dashboards for {} installed on retry {n}", dep.name())
+                    }
+                    None => tracing::error!(
+                        "dashboards for {} still not installed after {} retries",
+                        dep.name(),
+                        DASHBOARDS_RETRY.len()
+                    ),
+                }
+            });
         }
-        let dash = crate::recipes::dashboards_base(deployment);
-        attach_pattern_fields(&c, &dash, scope.as_deref(), &u, &p, &mut saved_objects).await;
-        let mut req = c
-            .post(format!(
-                "{dash}/api/saved_objects/_bulk_create?overwrite=true"
-            ))
-            .basic_auth(&u, Some(&p))
-            .header("osd-xsrf", "true");
-        if let Some(t) = &scope {
-            req = req.header("securitytenant", t);
-        }
-        let _ = req.json(&saved_objects).send().await;
     }
-    Ok(())
+    Ok(warnings)
+}
+
+/// Backoff between the background attempts to write a policy's Dashboards
+/// objects after a miss: about four minutes in all, then it gives up and logs.
+const DASHBOARDS_RETRY: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(120),
+];
+
+/// Run `attempt` after each delay until it reports no failures. `Some(n)` is
+/// the 1-based retry that succeeded, `None` means every retry failed.
+async fn retry_with_delays<F, Fut>(delays: &[std::time::Duration], mut attempt: F) -> Option<usize>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    for (i, d) in delays.iter().enumerate() {
+        tokio::time::sleep(*d).await;
+        if attempt().await.is_empty() {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// Write saved objects into the deployment's Dashboards (tenant or workspace
+/// scoped as everywhere else) and say what failed; empty means all landed.
+async fn push_saved_objects(
+    deployment: &Deployment,
+    objs: &mut [serde_json::Value],
+) -> Vec<String> {
+    let (u, p) = crate::k8s::admin_creds(deployment).await;
+    let c = match crate::recipes::http() {
+        Ok(c) => c,
+        Err(e) => return vec![format!("http client: {e}")],
+    };
+    let scope = crate::recipes::tenant_scope(deployment).await;
+    if scope.is_some() {
+        crate::recipes::ensure_tenant(deployment).await;
+    }
+    let dash = crate::recipes::dashboards_base(deployment);
+    attach_pattern_fields(&c, &dash, scope.as_deref(), &u, &p, objs).await;
+    let mut req = c
+        .post(format!(
+            "{dash}/api/saved_objects/_bulk_create?overwrite=true"
+        ))
+        .basic_auth(&u, Some(&p))
+        .header("osd-xsrf", "true");
+    if let Some(t) = &scope {
+        req = req.header("securitytenant", t);
+    }
+    match req.json(&*objs).send().await {
+        Err(e) => vec![format!("request failed: {e}")],
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            bulk_create_failures(status, &text)
+        }
+    }
+}
+
+/// What a `_bulk_create` answer says went wrong, as one line each; empty when
+/// everything landed. It answers 200 with a per-object `error` for anything
+/// it rejected, so the status alone tells nothing.
+pub(crate) fn bulk_create_failures(status: u16, body: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let mut out = Vec::new();
+    if !(200..300).contains(&status) {
+        let excerpt: String = body.chars().take(200).collect();
+        out.push(format!("HTTP {status}: {excerpt}"));
+    }
+    if let Some(objs) = v.get("saved_objects").and_then(|o| o.as_array()) {
+        for o in objs {
+            if let Some(e) = o.get("error") {
+                out.push(format!(
+                    "{}: {}",
+                    o.get("id").and_then(|i| i.as_str()).unwrap_or("?"),
+                    e.get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("rejected")
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Attach the live field list to every index pattern in a `_bulk_create` batch,
@@ -773,6 +869,55 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn bulk_create_clean_200_has_no_failures() {
+        let b = r#"{"saved_objects":[{"id":"a","type":"index-pattern"}]}"#;
+        assert!(bulk_create_failures(200, b).is_empty());
+    }
+
+    #[test]
+    fn bulk_create_200_with_per_object_errors_is_reported() {
+        let b = r#"{"saved_objects":[{"id":"a"},{"id":"b","error":{"message":"conflict","statusCode":409}},{"id":"c","error":{}}]}"#;
+        assert_eq!(
+            bulk_create_failures(200, b),
+            vec!["b: conflict", "c: rejected"]
+        );
+    }
+
+    #[test]
+    fn bulk_create_500_is_reported_even_without_json() {
+        let f = bulk_create_failures(500, "upstream down");
+        assert_eq!(f, vec!["HTTP 500: upstream down"]);
+        assert_eq!(bulk_create_failures(503, "").len(), 1);
+    }
+
+    #[test]
+    fn retry_stops_at_first_success_and_gives_up_after_the_last() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let zero = [std::time::Duration::ZERO; 4];
+        let calls = std::cell::Cell::new(0usize);
+        let ok_on_third = rt.block_on(retry_with_delays(&zero, || {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move {
+                if n < 3 {
+                    vec!["down".to_string()]
+                } else {
+                    vec![]
+                }
+            }
+        }));
+        assert_eq!(ok_on_third, Some(3));
+        assert_eq!(calls.get(), 3);
+        let never = rt.block_on(retry_with_delays(&zero, || async {
+            vec!["down".to_string()]
+        }));
+        assert_eq!(never, None);
+    }
 
     /// Path to the CANONICAL nginx registry package (#74) — the frozen
     /// extraction of the built-in nginx recipe, kept byte-equivalent to the
