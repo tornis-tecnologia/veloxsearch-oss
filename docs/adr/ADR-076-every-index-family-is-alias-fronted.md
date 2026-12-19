@@ -53,8 +53,9 @@ keeping the name, so no collector or agent config changes:
 4. one atomic `_aliases` request: `remove_index <name>` + `add <name>-000001`
    as `<name>`, `is_write_index: true`.
 
-Old data stays searchable under the same name. On any failure the partial clone
-is deleted and the write block lifted, leaving the pre-migration state, and the
+Old data stays searchable under the same name. On a failure, if `<name>` is still the concrete legacy index, the partial clone
+is deleted (if it is already the alias the swap landed and nothing is deleted;
+if the probe fails nothing is) and the write block lifted, leaving the pre-migration state, and the
 next apply retries. A `<name>-000001` found next to a concrete `<name>` is a
 stale partial copy (the legacy index kept taking writes after it) and is always
 deleted and re-cloned, never swapped in. Writes are rejected (and retried by Fluent Bit) only between 1 and 4.

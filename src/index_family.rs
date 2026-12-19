@@ -113,6 +113,26 @@ pub fn plan(f: Found) -> Plan {
     }
 }
 
+/// What to do after a failed migration step, from what `<name>` is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// `<name>` is an alias: the swap landed, the response was lost.
+    Swapped,
+    /// `<name>` is still the concrete legacy index: undo the partial work.
+    RollBack,
+    /// Unknown or inconsistent: do nothing destructive, report the error.
+    Leave,
+}
+
+pub fn after_failure(legacy_is_concrete: bool, legacy_is_alias: bool, probe_ok: bool) -> Failure {
+    match (probe_ok, legacy_is_alias, legacy_is_concrete) {
+        (false, _, _) => Failure::Leave,
+        (true, true, _) => Failure::Swapped,
+        (true, false, true) => Failure::RollBack,
+        (true, false, false) => Failure::Leave,
+    }
+}
+
 /// How [`ensure_write_alias`] left the family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -240,11 +260,33 @@ pub async fn ensure_write_alias(
             }
             .await;
             if r.is_err() {
-                // Back to the pre-migration state: the partial clone goes
-                // first, then the block (the next run's stale-clone rule
-                // covers a failed delete here).
-                drop_first().await;
-                unblock().await;
+                // The swap may have landed with its response lost: ask the
+                // cluster what `<name>` is before deleting anything.
+                let probe = async {
+                    let alias = c
+                        .get(format!("{base}/_alias/{name}"))
+                        .basic_auth(u, Some(p))
+                        .send()
+                        .await
+                        .ok()?
+                        .status()
+                        .is_success();
+                    let head = exists(c, format!("{base}/{name}"), u, p).await.ok()?;
+                    Some((head && !alias, alias))
+                }
+                .await;
+                let (concrete, alias) = probe.unwrap_or_default();
+                match after_failure(concrete, alias, probe.is_some()) {
+                    Failure::Swapped => return Ok(Outcome::Migrated),
+                    Failure::RollBack => {
+                        // Back to the pre-migration state: the partial clone
+                        // goes first, then the block (the next run's
+                        // stale-clone rule covers a failed delete here).
+                        drop_first().await;
+                        unblock().await;
+                    }
+                    Failure::Leave => {}
+                }
             }
             r.map(|()| Outcome::Migrated)
         }
@@ -272,6 +314,19 @@ mod tests {
             bare_template("x")["template"]["settings"][ROLLOVER_ALIAS_SETTING],
             "x"
         );
+    }
+
+    #[test]
+    fn a_failed_migration_only_rolls_back_a_still_concrete_legacy_index() {
+        // the swap landed and its response was lost: keep everything
+        assert_eq!(after_failure(false, true, true), Failure::Swapped);
+        // still the legacy concrete index: undo
+        assert_eq!(after_failure(true, false, true), Failure::RollBack);
+        // the probe itself failed: nothing destructive
+        assert_eq!(after_failure(true, false, false), Failure::Leave);
+        assert_eq!(after_failure(false, true, false), Failure::Leave);
+        // neither alias nor concrete: unknown, leave it
+        assert_eq!(after_failure(false, false, true), Failure::Leave);
     }
 
     #[test]
