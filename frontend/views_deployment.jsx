@@ -603,6 +603,11 @@ function RetentionPanel({ d, lang, locked }) {
           )}
           {(st.state === "customized" || (st.otel || []).some(o => o.state === "customized")) &&
             <p className="hint" style={{ marginTop: 10 }}>{t.ret_customized_p}</p>}
+          {st.tiers && (
+            <p className="hint mono" style={{ marginTop: 8 }} data-testid="retention-tiers">
+              {t.ret_tiers_walk.replace("{0}", `${st.tiers.hot}d`).replace("{1}", `${st.tiers.warm}d`).replace("{2}", `${st.tiers.cold}d`)}
+            </p>
+          )}
           {st.days && <p className="hint" style={{ marginTop: 8 }} data-testid="retention-when">{t.ret_when_p}</p>}
           {st.default_days && (
             <Btn variant="outline" disabled={busy || !!locked} style={{ marginTop: 12 }}

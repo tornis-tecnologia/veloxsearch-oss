@@ -218,7 +218,7 @@ function App() {
   // ── API-backed handlers ────────────────────────────────────────
   // Toast AND rethrow (same contract as toggleOtelStack): the wizard keeps its
   // submit button disabled until this settles and must re-arm it on failure.
-  async function createCluster({ name, purpose, size, sources, extra, memory, disk, version, snapshot, retentionDays }) {
+  async function createCluster({ name, purpose, size, sources, extra, memory, disk, version, snapshot, retentionDays, tiers }) {
     const monitors = Object.keys(sources || {}).filter(k => sources[k]).join(",");
     try {
       // Heads-up signal (ADR-031): a node-local/absent default means this create
@@ -237,6 +237,8 @@ function App() {
         snapshot: snapshot || null,
         // ADR-062: null = the installation default for the purpose.
         retention_days: retentionDays || null,
+        // ADR-077 am. 1: data tiers (create-only); their days are the retention.
+        tiers: tiers || null,
       });
       showToast(installedLonghorn ? tr.storage_installed_toast : tr.created_h);
       go({ name: "deployment", id: finalName, tab: "overview" });

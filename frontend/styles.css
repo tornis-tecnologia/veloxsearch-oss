@@ -646,6 +646,9 @@ button.badge { cursor: pointer; }
 
 /* data table; collapses to cards on a phone */
 .dtable { width: 100%; border-collapse: collapse; }
+/* The wizard's data-tier rows (ADR-077 am. 1): inputs fill their cells. */
+.tier-table td { padding: 6px 8px; }
+.tier-table .input { width: 100%; min-width: 0; }
 .dtable th {
   text-align: left; font-weight: 500; font-size: 11.5px; letter-spacing: .04em; text-transform: uppercase;
   color: var(--text-3); padding: 10px 14px; border-bottom: 1px solid var(--border); white-space: nowrap;
