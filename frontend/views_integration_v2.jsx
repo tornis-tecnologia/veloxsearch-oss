@@ -77,6 +77,15 @@ function secretOf(v) {
   return v && typeof v === "object" && !Array.isArray(v) && typeof v.$secret === "string" ? v.$secret : null;
 }
 
+// THE switch for #204. `compile2` refuses a metrics stream until the policy
+// carries an OTLP endpoint (ADR-074 §8; `save_policy_v2` never sets `ctx.otlp`),
+// so until that route lands the form offers metrics streams disabled and off.
+// Wiring `ctx.otlp` in the core: flip this to `true` and nothing else changes.
+const METRICS_ROUTED = false;
+const metricsUnrouted = (s) => !METRICS_ROUTED && s.event_type === "metrics";
+// A package with no stream left to offer: every event type of the version is metrics.
+const pkgUnavailable = (v) => !METRICS_ROUTED && !!v && (v.event_types || []).length > 0 && v.event_types.every(e => e === "metrics");
+
 function secretId(pkgId, streamId, scope, name) {
   return [pkgId, streamId, scope, name].filter(Boolean).join("-").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").slice(0, 64);
 }
@@ -114,7 +123,7 @@ function initialStream(s, act) {
     collect(d.fields, p && p.fields, `proc.${d.id}`);
   });
   return {
-    enabled: act ? !!act.enabled : s.enabled !== false,
+    enabled: metricsUnrouted(s) ? false : act ? !!act.enabled : s.enabled !== false,
     input: fieldDefaults(s.input.fields, act && act.input),
     parser: (act && act.parser) || (s.parser_field && s.parser_field.default) || "none",
     procs,
@@ -505,12 +514,13 @@ function AddPackageDialog({ open, onClose, lang, d, item, policies, agentsByPoli
             return (
               <div key={s.id} className={`mesh-card${st.enabled ? " on" : ""}`} style={{ marginBottom: 10, cursor: "default" }} data-testid={`pkg-stream-${s.id}`} data-on={st.enabled ? "1" : "0"}>
                 <label style={{ display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer" }}>
-                  <input type="checkbox" checked={st.enabled} style={{ marginTop: 3 }} data-testid={`pkg-stream-toggle-${s.id}`}
+                  <input type="checkbox" checked={st.enabled} disabled={metricsUnrouted(s)} style={{ marginTop: 3 }} data-testid={`pkg-stream-toggle-${s.id}`}
                     onChange={e => setStream(s.id, x => ({ ...x, enabled: e.target.checked }))} />
                   <span style={{ minWidth: 0 }}>
                     <b>{loc(s.title, lang, s.id)}</b>
                     <span className="badge mono" style={{ marginLeft: 8 }}>{t[`pkg_signal_${s.signal}`] || s.signal}</span>
                     {loc(s.description, lang, "") && <div className="hint">{loc(s.description, lang, "")}</div>}
+                    {metricsUnrouted(s) && <div className="hint" style={{ color: "var(--warn-text)" }} data-testid={`pkg-stream-unrouted-${s.id}`}>{t.pkg_metrics_unrouted}</div>}
                     <div className="hint mono" style={{ fontSize: 11.5 }}>
                       {s.artifact ? `${t.pkg_artifact}: ${s.artifact}` : t.pkg_metrics_dest}
                     </div>
@@ -667,6 +677,7 @@ function AgentCatalogue({ d, lang, mesh, locked, onToast, onChanged }) {
   const items = (view && view.packages) || [];
   const cats = Array.from(new Set(items.flatMap(p => p.categories || []))).sort();
   const needle = q.trim().toLowerCase();
+  const offeredVer = (p) => (p.versions || []).find(v => v.version === p.offered) || (p.versions || [])[0];
   const sigOf = (p) => { const v = (p.versions || []).find(x => x.version === p.offered) || (p.versions || [])[0] || {}; return v.signals || []; };
   const shown = items
     .filter(p => cat === "all" || (cat === "installed" ? p.policies.length > 0 : (p.categories || []).includes(cat)))
@@ -740,6 +751,7 @@ function AgentCatalogue({ d, lang, mesh, locked, onToast, onChanged }) {
               const on = p.policies.length > 0;
               const title = loc(p.title, lang, p.id);
               const latest = (p.versions || []).find(v => v.version === p.latest) || (p.versions || [])[0] || {};
+              const unavail = pkgUnavailable(offeredVer(p));
               return (
                 <div key={p.id} className={`card integ-card${on ? " on" : ""}`} data-testid={`pkg-${p.id}`} data-state={on ? "installed" : "available"}>
                   <div className="top">
@@ -747,16 +759,17 @@ function AgentCatalogue({ d, lang, mesh, locked, onToast, onChanged }) {
                     <b title={title}>{title}</b>
                   </div>
                   <div className="d">{loc(p.summary, lang, "")}</div>
+                  {unavail && <p className="hint" style={{ color: "var(--warn-text)" }} data-testid={`pkg-unavailable-${p.id}`}>{t.pkg_metrics_unavailable}</p>}
                   {!p.offered && <p className="hint" style={{ color: "var(--warn-text)" }}>{t.pkg_not_offered.replace("{v}", latest.min_mesh_version || "?")}</p>}
                   <div className="ft">
                     {!on ? (
-                      <Btn variant="outline" size="sm" icon="plus" disabled={!p.offered || !!locked || busy === p.id}
+                      <Btn variant="outline" size="sm" icon="plus" disabled={!p.offered || unavail || !!locked || busy === p.id}
                         data-testid={`pkg-add-${p.id}`} onClick={() => setDialog({ item: p })}>{t.pkg_add}</Btn>
                     ) : (
                       <>
                         <span className="badge green" data-testid={`pkg-installed-${p.id}`}><Icon name="check" size={11} />{t.pkg_in_policies.replace("{n}", p.policies.length)}</span>
                         <Menu label={t.more_actions} testid={`pkg-menu-${p.id}`} items={[
-                          { label: t.pkg_add_to_policy, icon: "plus", disabled: !p.offered || !!locked, onClick: () => setDialog({ item: p }) },
+                          { label: t.pkg_add_to_policy, icon: "plus", disabled: !p.offered || unavail || !!locked, onClick: () => setDialog({ item: p }) },
                           { sep: true },
                           ...p.policies.map(pid => ({ label: t.pkg_configure_in.replace("{policy}", pid), icon: "sliders", disabled: !!locked,
                             testid: `pkg-edit-${p.id}-${pid}`, onClick: () => setDialog({ item: p, policy: pid }) })),
