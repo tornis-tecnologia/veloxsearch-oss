@@ -94,16 +94,20 @@ pub enum Plan {
     Nothing,
     /// Fresh install: create `<name>-000001` with the write alias.
     Create,
-    /// Legacy concrete index: block writes, clone (unless a previous attempt
-    /// already did), wait, swap.
-    Migrate { clone: bool },
+    /// Legacy concrete index: block writes, clone, wait, swap. A leftover
+    /// `<name>-000001` next to the concrete index is a partial copy of an
+    /// earlier failed attempt (the legacy index kept receiving writes after
+    /// it), never trusted: `discard_stale` deletes it first.
+    Migrate { discard_stale: bool },
 }
 
 pub fn plan(f: Found) -> Plan {
     if f.alias {
         Plan::Nothing
     } else if f.concrete {
-        Plan::Migrate { clone: !f.first }
+        Plan::Migrate {
+            discard_stale: f.first,
+        }
     } else {
         Plan::Create
     }
@@ -173,7 +177,7 @@ pub async fn ensure_write_alias(
             .await?;
             Ok(Outcome::Created)
         }
-        Plan::Migrate { clone } => {
+        Plan::Migrate { discard_stale } => {
             let unblock = || async {
                 // Best effort: leave the legacy index writable on any failure.
                 let _ = c
@@ -183,23 +187,35 @@ pub async fn ensure_write_alias(
                     .send()
                     .await;
             };
+            let drop_first = || async {
+                let _ = c
+                    .delete(format!("{base}/{first}"))
+                    .basic_auth(u, Some(p))
+                    .send()
+                    .await;
+            };
             let r = async {
-                if clone {
+                if discard_stale {
                     ok(
-                        c.put(format!("{base}/{name}/_settings"))
-                            .basic_auth(u, Some(p))
-                            .json(&json!({ "index.blocks.write": true })),
-                        "blocking writes on the legacy index",
-                    )
-                    .await?;
-                    ok(
-                        c.post(format!("{base}/{name}/_clone/{first}"))
-                            .basic_auth(u, Some(p))
-                            .json(&clone_body(name)),
-                        "cloning the legacy index",
+                        c.delete(format!("{base}/{first}")).basic_auth(u, Some(p)),
+                        "discarding a stale clone",
                     )
                     .await?;
                 }
+                ok(
+                    c.put(format!("{base}/{name}/_settings"))
+                        .basic_auth(u, Some(p))
+                        .json(&json!({ "index.blocks.write": true })),
+                    "blocking writes on the legacy index",
+                )
+                .await?;
+                ok(
+                    c.post(format!("{base}/{name}/_clone/{first}"))
+                        .basic_auth(u, Some(p))
+                        .json(&clone_body(name)),
+                    "cloning the legacy index",
+                )
+                .await?;
                 let h: Value = c
                     .get(format!(
                         "{base}/_cluster/health/{first}?wait_for_status=yellow&timeout=60s"
@@ -224,6 +240,10 @@ pub async fn ensure_write_alias(
             }
             .await;
             if r.is_err() {
+                // Back to the pre-migration state: the partial clone goes
+                // first, then the block (the next run's stale-clone rule
+                // covers a failed delete here).
+                drop_first().await;
                 unblock().await;
             }
             r.map(|()| Outcome::Migrated)
@@ -278,14 +298,25 @@ mod tests {
             concrete: true,
             ..Found::default()
         };
-        assert_eq!(plan(f), Plan::Migrate { clone: true });
-        // A previous attempt got as far as the clone: do not clone again.
+        assert_eq!(
+            plan(f),
+            Plan::Migrate {
+                discard_stale: false
+            }
+        );
+        // A stale `-000001` beside the concrete index (a failed earlier
+        // attempt) is discarded and cloned afresh, never swapped in.
         let f = Found {
             concrete: true,
             first: true,
             ..Found::default()
         };
-        assert_eq!(plan(f), Plan::Migrate { clone: false });
+        assert_eq!(
+            plan(f),
+            Plan::Migrate {
+                discard_stale: true
+            }
+        );
         let s = swap_body("a");
         assert_eq!(s["actions"][0]["remove_index"]["index"], "a");
         assert_eq!(s["actions"][1]["add"]["index"], "a-000001");
