@@ -281,8 +281,11 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const dirty = name.trim() || step > 0;
   const purposeLabel = STR[lang]["p_" + (purpose === "observability" ? "obs" : purpose === "security" ? "sec" : "search") + "_t"];
   const sizeLabel = tiered ? t.tiers_label : advanced ? t.size_custom : (t[`size_${size}`] || sz.label);
+  const tierPods = tiered
+    ? tierLines(tiers, tierDefaults, lang).reduce((n, l) => n + (parseInt(l.nodes, 10) || 0), 0)
+    : 0;
   const sizeFacts = tiered
-    ? tierLines(tiers, tierDefaults, lang).map(l => `${l.nodes}× ${l.memory}`).join(" · ")
+    ? `${tierPods} ${t.nodes}`
     : `${fmtQty(memNode, lang)} · ${fmtQty(diskNode, lang)}`;
   const toggleTiers = (on) => {
     setTiersOn(on);
@@ -391,7 +394,7 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
           {step === 1 && (
             <div className="view-enter">
               <h2 className="sub-title">{t.wiz_size_q}</h2>
-              <p className="hint" style={{ marginBottom: 16 }}>{t.wiz_size_p}</p>
+              {!tiered && <p className="hint" style={{ marginBottom: 16 }}>{t.wiz_size_p}</p>}
               {purpose !== "search" && (
                 <div style={{ marginBottom: 14 }}>
                   <label className="check-row" data-testid="tiers-toggle">
@@ -472,7 +475,7 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
                 <div className="kvrow"><span className="k">{t.version_label}</span><span className="v">{chosenVersion || "—"}</span></div>
                 {tiered ? (
                   <>
-                    <div className="kvrow"><span className="k">{t.review_size}</span><span className="v sans">{sizeLabel} · <span className="mono">{nodes + (tierLines(tiers, tierDefaults, lang).length > 3 ? tierDefaults.masters.count : 0)} {t.nodes}</span></span></div>
+                    <div className="kvrow"><span className="k">{t.review_size}</span><span className="v sans">{sizeLabel} · <span className="mono">{tierPods} {t.nodes}</span></span></div>
                     <div className="kvrow" data-testid="review-tiers"><span className="k">{t.tiers_label}</span>
                       <span className="v mono" style={{ textAlign: "right" }}>
                         {tierLines(tiers, tierDefaults, lang).map(l => (
