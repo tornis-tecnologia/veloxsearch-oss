@@ -1086,7 +1086,11 @@ pub(crate) fn check_stream_os(
         return Ok(());
     }
     for s in &pkg.streams {
-        let on = act.streams.get(&s.id).map(|x| x.enabled).unwrap_or(s.enabled);
+        let on = act
+            .streams
+            .get(&s.id)
+            .map(|x| x.enabled)
+            .unwrap_or(s.enabled);
         let runs = s.os_or(&pkg.manifest.compatibility.os);
         if on && !policy_os.iter().any(|o| runs.contains(o)) {
             let names = |v: &[velox_integrations::spec2::Os]| {
@@ -1149,7 +1153,8 @@ async fn save_policy_v2(
     // (#207) Refuse an enabled stream no agent of this policy can run.
     let policy_os = policy_agent_os(dep, &draft.id).await;
     for (p, a) in packages.iter().zip(&activations) {
-        check_stream_os(p, a, &policy_os).map_err(|e| anyhow::anyhow!("policy {}: {e}", draft.id))?;
+        check_stream_os(p, a, &policy_os)
+            .map_err(|e| anyhow::anyhow!("policy {}: {e}", draft.id))?;
     }
 
     let mut ctx = compile2::Context::new(&os);
@@ -1421,12 +1426,22 @@ mod tests {
     use super::*;
 
     // (#207) check_stream_os: a pure function over (package, activation, OS).
-    fn os_pkg(pkg_os: &[velox_integrations::spec2::Os], streams: &[(&str, &[velox_integrations::spec2::Os], bool)]) -> velox_integrations::spec2::Package {
+    fn os_pkg(
+        pkg_os: &[velox_integrations::spec2::Os],
+        streams: &[(&str, &[velox_integrations::spec2::Os], bool)],
+    ) -> velox_integrations::spec2::Package {
         use std::collections::BTreeMap;
-        let manifest = "spec_version: \"2.0\"\nid: win\nversion: 1.0.0\nrelease: ga\ntitle: {en: W}\nsummary: {en: W}\ncategories: [custom]\ncompatibility: {min_mesh_version: 0.15.0, min_agent_version: 0.2.0, min_fluent_bit_version: 3.2.0, os: [linux, windows, darwin]}\nstreams: [log]\nfiles:\n  - {path: streams/log/stream.yaml, sha256: 0000000000000000000000000000000000000000000000000000000000000000}\nsignature: {algorithm: ed25519, key_id: k, value: AAAA}\n";
-        let stream = "id: log\ntitle: {en: L}\nsignal: logs\nevent_type: logs\ninput:\n  plugin: tail\n  fields: []\n";
+        let manifest = "spec_version: \"2.0\"\nid: win\nversion: 1.0.0\nrelease: ga\ntitle: {en: W}\nsummary: {en: W}\ncategories: [custom]\ncompatibility: {min_mesh_version: 0.15.0, min_agent_version: 0.2.0, min_fluent_bit_version: 3.2.0, os: [linux, windows, darwin]}\nstreams: [log]\nfiles:\n  - {path: streams/log/stream.yaml, sha256: 0000000000000000000000000000000000000000000000000000000000000000}\n  - {path: streams/log/index-template.json, sha256: 0000000000000000000000000000000000000000000000000000000000000000}\nsignature: {algorithm: ed25519, key_id: k, value: AAAA}\n";
+        let stream = "id: log\ntitle: {en: L}\nsignal: logs\nevent_type: logs\ninput:\n  plugin: tail\n  fields: []\nbackend:\n  index_template: index-template.json\n";
         let mut f = BTreeMap::new();
-        f.insert("streams/log/stream.yaml".to_string(), stream.as_bytes().to_vec());
+        f.insert(
+            "streams/log/stream.yaml".to_string(),
+            stream.as_bytes().to_vec(),
+        );
+        f.insert(
+            "streams/log/index-template.json".to_string(),
+            br#"{"template":{"settings":{"index.number_of_shards":1},"mappings":{"properties":{}}}}"#.to_vec(),
+        );
         let mut pkg = velox_integrations::spec2::Package::from_files(manifest, f).unwrap();
         pkg.manifest.compatibility.os = pkg_os.to_vec();
         let base = pkg.streams[0].clone();
@@ -1451,7 +1466,13 @@ mod tests {
             streams: on
                 .iter()
                 .map(|(k, e)| {
-                    (k.to_string(), velox_integrations::spec2::StreamActivation { enabled: *e, ..Default::default() })
+                    (
+                        k.to_string(),
+                        velox_integrations::spec2::StreamActivation {
+                            enabled: *e,
+                            ..Default::default()
+                        },
+                    )
                 })
                 .collect(),
         }
@@ -1462,7 +1483,13 @@ mod tests {
         use velox_integrations::spec2::Os::*;
         let p = os_pkg(&[Windows], &[("events", &[], true)]);
         let e = check_stream_os(&p, &os_act(&[("events", true)]), &[Linux]).unwrap_err();
-        assert!(e.contains("package win") && e.contains("stream events") && e.contains("windows") && e.contains("linux"), "{e}");
+        assert!(
+            e.contains("package win")
+                && e.contains("stream events")
+                && e.contains("windows")
+                && e.contains("linux"),
+            "{e}"
+        );
         assert!(check_stream_os(&p, &os_act(&[("events", true)]), &[Windows]).is_ok());
         // one matching agent among several is enough
         assert!(check_stream_os(&p, &os_act(&[("events", true)]), &[Linux, Windows]).is_ok());
@@ -1471,11 +1498,17 @@ mod tests {
     #[test]
     fn a_mixed_package_saves_with_only_the_matching_streams_on() {
         use velox_integrations::spec2::Os::*;
-        let p = os_pkg(&[Linux, Windows], &[("journal", &[Linux], false), ("evtx", &[Windows], false)]);
+        let p = os_pkg(
+            &[Linux, Windows],
+            &[("journal", &[Linux], false), ("evtx", &[Windows], false)],
+        );
         // matching on, the other off: fine
-        assert!(check_stream_os(&p, &os_act(&[("journal", true), ("evtx", false)]), &[Linux]).is_ok());
+        assert!(
+            check_stream_os(&p, &os_act(&[("journal", true), ("evtx", false)]), &[Linux]).is_ok()
+        );
         // the non-matching one enabled explicitly: refused, and it names the stream
-        let e = check_stream_os(&p, &os_act(&[("journal", true), ("evtx", true)]), &[Linux]).unwrap_err();
+        let e = check_stream_os(&p, &os_act(&[("journal", true), ("evtx", true)]), &[Linux])
+            .unwrap_err();
         assert!(e.contains("stream evtx"), "{e}");
         // absent from the activation falls back to the package default
         let p2 = os_pkg(&[Linux, Windows], &[("evtx", &[Windows], true)]);
