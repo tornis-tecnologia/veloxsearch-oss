@@ -1,0 +1,403 @@
+// Copyright (C) 2026 Tornis Desenvolvimento
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The hot/warm/cold data-tier rules (ADR-077 amendment 1, issue #291).
+//!
+//! A tiered deployment keeps fresh indices on fast, memory-rich `nodes` (hot),
+//! moves them to `warm` once they stop taking writes, to `cold` once they are
+//! rarely read, and deletes them at the end of the cold phase. Everything that
+//! decides a number lives here, pure: the lifecycle days, how much disk a GB of
+//! RAM may carry per tier, the CPU a pool gets from its memory, and when a
+//! deployment gets dedicated masters. `topology` builds the pools from these
+//! rules, `profiles` the ISM policy, `api` validates a create against them, and
+//! the wizard reads the same values from `GET /api/tier_defaults`, so the form
+//! and the server cannot disagree.
+//!
+//! Why these numbers:
+//!
+//!  * **RAM:disk** — the ratios of the managed offerings' hot/warm/cold
+//!    profiles: an OpenSearch node can only keep so many shards' segment
+//!    metadata and caches per GB of heap, and the read pattern of each tier
+//!    (search-heavy → archive) sets how far that stretches. The maximum is
+//!    enforced; there is no minimum (a small disk is only a small deployment).
+//!  * **CPU from memory** — CPU follows the same ratio: a hot node indexes and
+//!    searches, a cold one mostly sits. `request = memory GB ÷ divisor` with a
+//!    500m floor (below that a JVM's GC alone starves the node), and the limit
+//!    is twice the request so bursts (merges, recoveries) are not throttled.
+//!  * **Minimum nodes 3 / 2 / 2** — an index keeps one replica, and a replica
+//!    can only be placed on a second node *of the same tier*; one warm node
+//!    would leave every warm index yellow forever. Hot keeps the 3 of ADR-016.
+//!  * **Masters above 5 nodes** — the user's rule (ADR-077 decision 6): above
+//!    5 OpenSearch nodes, 3 dedicated cluster managers; never 2 (the operator's
+//!    restart guard lets the second drop quorum). With the tier minimums every
+//!    tiered deployment has at least 7 nodes, so it always gets them.
+
+use serde::Serialize;
+
+use crate::k8s::parse_mem_mib;
+use crate::retention;
+use crate::topology::PoolKind;
+
+/// A data tier. Each is one node pool; `Hot` is the `nodes` pool every
+/// deployment has (ADR-077 rule 1), so an untiered deployment is all-hot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    Hot,
+    Warm,
+    Cold,
+}
+
+impl Tier {
+    pub const ALL: [Tier; 3] = [Tier::Hot, Tier::Warm, Tier::Cold];
+
+    /// The value of the `temp` node attribute, the ISM allocation target and
+    /// the wire name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Hot => "hot",
+            Tier::Warm => "warm",
+            Tier::Cold => "cold",
+        }
+    }
+
+    pub fn kind(self) -> PoolKind {
+        match self {
+            Tier::Hot => PoolKind::Hot,
+            Tier::Warm => PoolKind::Warm,
+            Tier::Cold => PoolKind::Cold,
+        }
+    }
+}
+
+/// GB of disk per GB of RAM: the default the wizard proposes and the maximum
+/// a create accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ratio {
+    pub default: u32,
+    pub max: u32,
+}
+
+pub fn ratio(t: Tier) -> Ratio {
+    match t {
+        Tier::Hot => Ratio {
+            default: 16,
+            max: 32,
+        },
+        Tier::Warm => Ratio {
+            default: 128,
+            max: 256,
+        },
+        Tier::Cold => Ratio {
+            default: 512,
+            max: 1500,
+        },
+    }
+}
+
+/// GB of memory per vCPU of request. Coordinating nodes merge result sets the
+/// way hot nodes search, so they share hot's divisor; ML runs models on the
+/// CPU, so it gets twice the hot share.
+fn gb_per_vcpu(kind: PoolKind) -> u64 {
+    match kind {
+        PoolKind::Hot | PoolKind::Masters | PoolKind::Coord => 4,
+        PoolKind::Warm => 8,
+        PoolKind::Cold => 16,
+        PoolKind::Ml => 2,
+    }
+}
+
+/// Below this a JVM's own GC and the operator's sidecars starve the node.
+const MIN_CPU_MILLIS: u64 = 500;
+
+/// Millicores as a Kubernetes quantity: whole cores as `"N"` (what the size
+/// presets write), else `"Nm"`.
+fn cpu_quantity(millis: u64) -> String {
+    if millis % 1000 == 0 {
+        (millis / 1000).to_string()
+    } else {
+        format!("{millis}m")
+    }
+}
+
+/// The `(request, limit)` CPU a pool of `kind` gets from its memory. `None`
+/// when `memory` is not a quantity (the caller's memory check reports that).
+pub fn cpu_for(kind: PoolKind, memory: &str) -> Option<(String, String)> {
+    let mib = parse_mem_mib(memory)?;
+    let millis = (mib * 1000 / (1024 * gb_per_vcpu(kind))).max(MIN_CPU_MILLIS);
+    Some((cpu_quantity(millis), cpu_quantity(millis * 2)))
+}
+
+/// Refuse a disk above `memory × max ratio` for the tier.
+pub fn disk_check(t: Tier, memory: &str, disk: &str) -> Result<(), String> {
+    let name = t.name();
+    let mem =
+        parse_mem_mib(memory).ok_or_else(|| format!("{name} tier: invalid memory '{memory}'"))?;
+    let dsk = parse_mem_mib(disk)
+        .ok_or_else(|| format!("{name} tier: invalid disk '{disk}': use a quantity like 64Gi"))?;
+    let max = ratio(t).max;
+    if dsk > mem * u64::from(max) {
+        return Err(format!(
+            "{name} tier: disk {disk} is above the 1:{max} RAM:disk maximum for \
+             {memory} of memory ({}Gi at most)",
+            mem * u64::from(max) / 1024
+        ));
+    }
+    Ok(())
+}
+
+/// The CR annotation that marks a deployment as tiered and carries its
+/// lifecycle (ADR-041/062 pattern: the intent lives on the CR, never in
+/// memory). Its total is also stamped as the deployment's retention.
+pub const ANNOTATION: &str = "veloxsearch.ai/tiers";
+
+/// How many days an index spends in each tier; it is deleted at the end of the
+/// cold phase, so the total is the deployment's retention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Lifecycle {
+    pub hot: u32,
+    pub warm: u32,
+    pub cold: u32,
+}
+
+impl Lifecycle {
+    pub const DEFAULT: Lifecycle = Lifecycle {
+        hot: 3,
+        warm: 7,
+        cold: 14,
+    };
+
+    pub fn total(&self) -> u32 {
+        self.hot.saturating_add(self.warm).saturating_add(self.cold)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (t, d) in [("hot", self.hot), ("warm", self.warm), ("cold", self.cold)] {
+            if d == 0 {
+                return Err(format!(
+                    "{t} tier: an index spends at least 1 day in each tier"
+                ));
+            }
+        }
+        let total = self.total();
+        if total > retention::MAX_DAYS {
+            return Err(format!(
+                "the tiers add up to {total} days; the retention maximum is {} days",
+                retention::MAX_DAYS
+            ));
+        }
+        Ok(())
+    }
+
+    /// `hot=3d,warm=7d,cold=14d` — the annotation value.
+    pub fn render(&self) -> String {
+        format!(
+            "hot={},warm={},cold={}",
+            retention::render_age(self.hot),
+            retention::render_age(self.warm),
+            retention::render_age(self.cold)
+        )
+    }
+
+    /// The annotation value back. Anything but the three keys velox writes,
+    /// each once, reads as "not tiered" — the caller then treats the
+    /// deployment as untiered rather than guessing a lifecycle.
+    pub fn parse(value: &str) -> Option<Lifecycle> {
+        let (mut hot, mut warm, mut cold) = (None, None, None);
+        for part in value.trim().split(',') {
+            let (k, v) = part.split_once('=')?;
+            let slot = match k.trim() {
+                "hot" => &mut hot,
+                "warm" => &mut warm,
+                "cold" => &mut cold,
+                _ => return None,
+            };
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(retention::parse_age(v)?);
+        }
+        let l = Lifecycle {
+            hot: hot?,
+            warm: warm?,
+            cold: cold?,
+        };
+        l.validate().ok().map(|_| l)
+    }
+}
+
+/// The fewest nodes a tier may have (one replica needs a second node in it).
+pub fn min_nodes(t: Tier) -> u32 {
+    match t {
+        Tier::Hot => 3,
+        Tier::Warm | Tier::Cold => 2,
+    }
+}
+
+pub const DEDICATED_MASTERS: u32 = 3;
+/// Above this many OpenSearch nodes a deployment gets dedicated masters.
+pub const MASTERS_ABOVE: u32 = 5;
+
+/// `opensearch_nodes` counts every node of every pool except the dedicated
+/// masters themselves; Dashboards is not an OpenSearch node (ADR-077 dec. 6).
+pub fn needs_dedicated_masters(opensearch_nodes: u32) -> bool {
+    opensearch_nodes > MASTERS_ABOVE
+}
+
+/// Dedicated masters hold cluster state only: small heap, small disk. Fixed
+/// at create until PR4 makes them editable.
+pub const MASTER_MEMORY: &str = "2Gi";
+pub const MASTER_DISK: &str = "5Gi";
+
+/// One tier's row of `GET /api/tier_defaults`.
+#[derive(Debug, Serialize)]
+pub struct TierDefaults {
+    pub tier: &'static str,
+    pub default_ratio: u32,
+    pub max_ratio: u32,
+    pub min_nodes: u32,
+    pub gb_per_vcpu: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MasterDefaults {
+    pub above: u32,
+    pub count: u32,
+    pub memory: &'static str,
+    pub disk: &'static str,
+    pub gb_per_vcpu: u64,
+}
+
+/// The `GET /api/tier_defaults` payload: every number the wizard needs to
+/// propose and check a tiered create the way the server will.
+#[derive(Debug, Serialize)]
+pub struct Defaults {
+    pub lifecycle: Lifecycle,
+    pub max_days: u32,
+    pub min_cpu_millis: u64,
+    pub tiers: Vec<TierDefaults>,
+    pub masters: MasterDefaults,
+}
+
+pub fn defaults() -> Defaults {
+    Defaults {
+        lifecycle: Lifecycle::DEFAULT,
+        max_days: retention::MAX_DAYS,
+        min_cpu_millis: MIN_CPU_MILLIS,
+        tiers: Tier::ALL
+            .into_iter()
+            .map(|t| TierDefaults {
+                tier: t.name(),
+                default_ratio: ratio(t).default,
+                max_ratio: ratio(t).max,
+                min_nodes: min_nodes(t),
+                gb_per_vcpu: gb_per_vcpu(t.kind()),
+            })
+            .collect(),
+        masters: MasterDefaults {
+            above: MASTERS_ABOVE,
+            count: DEDICATED_MASTERS,
+            memory: MASTER_MEMORY,
+            disk: MASTER_DISK,
+            gb_per_vcpu: gb_per_vcpu(PoolKind::Masters),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::PoolKind;
+
+    fn cpu(kind: PoolKind, mem: &str) -> Option<(String, String)> {
+        cpu_for(kind, mem)
+    }
+    fn pair(r: &str, l: &str) -> Option<(String, String)> {
+        Some((r.to_string(), l.to_string()))
+    }
+
+    #[test]
+    fn ratios_are_the_spec_values() {
+        assert_eq!(
+            ratio(Tier::Hot),
+            Ratio {
+                default: 16,
+                max: 32
+            }
+        );
+        assert_eq!(
+            ratio(Tier::Warm),
+            Ratio {
+                default: 128,
+                max: 256
+            }
+        );
+        assert_eq!(
+            ratio(Tier::Cold),
+            Ratio {
+                default: 512,
+                max: 1500
+            }
+        );
+    }
+
+    #[test]
+    fn cpu_follows_memory_per_kind() {
+        assert_eq!(cpu(PoolKind::Hot, "8Gi"), pair("2", "4"));
+        assert_eq!(cpu(PoolKind::Warm, "8Gi"), pair("1", "2"));
+        assert_eq!(cpu(PoolKind::Cold, "8Gi"), pair("500m", "1"));
+        assert_eq!(cpu(PoolKind::Cold, "32Gi"), pair("2", "4"));
+        assert_eq!(cpu(PoolKind::Ml, "3Gi"), pair("1500m", "3"));
+        assert_eq!(cpu(PoolKind::Masters, "2Gi"), pair("500m", "1"));
+        assert_eq!(cpu(PoolKind::Hot, "6Gi"), pair("1500m", "3"));
+        assert_eq!(cpu(PoolKind::Hot, "nope"), None);
+    }
+
+    #[test]
+    fn disk_above_the_maximum_ratio_is_refused() {
+        assert!(disk_check(Tier::Hot, "2Gi", "64Gi").is_ok());
+        let e = disk_check(Tier::Hot, "2Gi", "65Gi").unwrap_err();
+        assert!(e.contains("1:32"), "{e}");
+        assert!(disk_check(Tier::Cold, "2Gi", "3000Gi").is_ok());
+        assert!(disk_check(Tier::Cold, "2Gi", "3001Gi").is_err());
+        assert!(disk_check(Tier::Warm, "2Gi", "1Gi").is_ok());
+    }
+
+    #[test]
+    fn lifecycle_round_trips_and_validates() {
+        assert_eq!(Lifecycle::DEFAULT.render(), "hot=3d,warm=7d,cold=14d");
+        assert_eq!(
+            Lifecycle::parse("hot=3d,warm=7d,cold=14d"),
+            Some(Lifecycle::DEFAULT)
+        );
+        assert_eq!(Lifecycle::DEFAULT.total(), 24);
+        assert!(Lifecycle {
+            hot: 0,
+            warm: 7,
+            cold: 14
+        }
+        .validate()
+        .is_err());
+        assert!(Lifecycle {
+            hot: 3000,
+            warm: 600,
+            cold: 51
+        }
+        .validate()
+        .is_err());
+        assert!(Lifecycle::DEFAULT.validate().is_ok());
+        assert_eq!(Lifecycle::parse("hot=3d,warm=7d"), None);
+        assert_eq!(Lifecycle::parse("garbage"), None);
+    }
+
+    #[test]
+    fn masters_rule_is_strictly_above_five() {
+        assert!(!needs_dedicated_masters(5));
+        assert!(needs_dedicated_masters(6));
+    }
+
+    #[test]
+    fn minimum_nodes_per_tier() {
+        assert_eq!(min_nodes(Tier::Hot), 3);
+        assert_eq!(min_nodes(Tier::Warm), 2);
+        assert_eq!(min_nodes(Tier::Cold), 2);
+    }
+}

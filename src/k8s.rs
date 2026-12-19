@@ -836,7 +836,7 @@ fn node_persistence(longhorn_sc: bool) -> serde_json::Value {
 
 /// Parse a Kubernetes memory quantity ("4Gi" / "512Mi" / "2G" / "1000M" /
 /// plain bytes) into MiB. Returns None when unparseable.
-fn parse_mem_mib(s: &str) -> Option<u64> {
+pub(crate) fn parse_mem_mib(s: &str) -> Option<u64> {
     let s = s.trim();
     let (num, to_bytes): (&str, f64) = if let Some(n) = s.strip_suffix("Gi") {
         (n, 1024.0 * 1024.0 * 1024.0)
