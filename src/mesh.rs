@@ -1043,6 +1043,67 @@ pub async fn save_policy(
     Ok(revision)
 }
 
+/// (#207) The OSes of the agents enrolled on `policy_id`, from the `velox.os`
+/// attribute each agent reports. The policy itself declares no OS, so this is
+/// the only source. Empty = unknown (no agent yet, a Mesh that cannot be
+/// asked, an OS this core does not know): the gate then does not apply.
+async fn policy_agent_os(
+    dep: &crate::scope::Deployment,
+    policy_id: &str,
+) -> Vec<velox_integrations::spec2::Os> {
+    use velox_integrations::spec2::Os;
+    let Ok(agents) = call_for::<Vec<serde_json::Value>>(dep, "agents", serde_json::json!({})).await
+    else {
+        return vec![];
+    };
+    let mut out: Vec<Os> = agents
+        .iter()
+        .filter(|a| a["policy_id"].as_str() == Some(policy_id))
+        .filter_map(|a| match a["attributes"]["velox.os"].as_str()? {
+            "linux" => Some(Os::Linux),
+            "windows" => Some(Os::Windows),
+            // Rust's `std::env::consts::OS` says "macos"; the spec says darwin.
+            "macos" | "darwin" => Some(Os::Darwin),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// (#207) Every ENABLED stream of the activation must run on at least one of
+/// the policy's OSes. `policy_os` empty = unknown: nothing is refused. A
+/// stream is enabled as the compiler reads it: the activation's flag, else the
+/// package's own default. A disabled stream is never checked, so a mixed
+/// package saves with only the matching streams on.
+pub(crate) fn check_stream_os(
+    pkg: &velox_integrations::spec2::Package,
+    act: &velox_integrations::spec2::Activation,
+    policy_os: &[velox_integrations::spec2::Os],
+) -> Result<(), String> {
+    if policy_os.is_empty() {
+        return Ok(());
+    }
+    for s in &pkg.streams {
+        let on = act.streams.get(&s.id).map(|x| x.enabled).unwrap_or(s.enabled);
+        let runs = s.os_or(&pkg.manifest.compatibility.os);
+        if on && !policy_os.iter().any(|o| runs.contains(o)) {
+            let names = |v: &[velox_integrations::spec2::Os]| {
+                v.iter().map(|o| o.name()).collect::<Vec<_>>().join(", ")
+            };
+            return Err(format!(
+                "package {} stream {} runs on {} only, but this policy's agents run {}; turn the stream off",
+                act.package_id,
+                s.id,
+                names(runs),
+                names(policy_os)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The Spec 2.0 save (ADR-074): resolve each activation's version in the
 /// registry index, fetch and verify the package (signature, then inventory),
 /// check it against the vendored plugin catalogue, compile the YAML and the
@@ -1083,6 +1144,12 @@ async fn save_policy_v2(
         act.spec_version = spec2::SPEC_VERSION.to_string();
         packages.push(pkg);
         activations.push(act);
+    }
+
+    // (#207) Refuse an enabled stream no agent of this policy can run.
+    let policy_os = policy_agent_os(dep, &draft.id).await;
+    for (p, a) in packages.iter().zip(&activations) {
+        check_stream_os(p, a, &policy_os).map_err(|e| anyhow::anyhow!("policy {}: {e}", draft.id))?;
     }
 
     let mut ctx = compile2::Context::new(&os);
@@ -1352,6 +1419,85 @@ pub fn password_of_pg_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // (#207) check_stream_os: a pure function over (package, activation, OS).
+    fn os_pkg(pkg_os: &[velox_integrations::spec2::Os], streams: &[(&str, &[velox_integrations::spec2::Os], bool)]) -> velox_integrations::spec2::Package {
+        use std::collections::BTreeMap;
+        let manifest = "spec_version: \"2.0\"\nid: win\nversion: 1.0.0\nrelease: ga\ntitle: {en: W}\nsummary: {en: W}\ncategories: [custom]\ncompatibility: {min_mesh_version: 0.15.0, min_agent_version: 0.2.0, min_fluent_bit_version: 3.2.0, os: [linux, windows, darwin]}\nstreams: [log]\nfiles:\n  - {path: streams/log/stream.yaml, sha256: 0000000000000000000000000000000000000000000000000000000000000000}\nsignature: {algorithm: ed25519, key_id: k, value: AAAA}\n";
+        let stream = "id: log\ntitle: {en: L}\nsignal: logs\nevent_type: logs\ninput:\n  plugin: tail\n  fields: []\n";
+        let mut f = BTreeMap::new();
+        f.insert("streams/log/stream.yaml".to_string(), stream.as_bytes().to_vec());
+        let mut pkg = velox_integrations::spec2::Package::from_files(manifest, f).unwrap();
+        pkg.manifest.compatibility.os = pkg_os.to_vec();
+        let base = pkg.streams[0].clone();
+        pkg.streams = streams
+            .iter()
+            .map(|(id, os, en)| {
+                let mut s = base.clone();
+                s.id = id.to_string();
+                s.os = os.to_vec();
+                s.enabled = *en;
+                s
+            })
+            .collect();
+        pkg
+    }
+
+    fn os_act(on: &[(&str, bool)]) -> velox_integrations::spec2::Activation {
+        velox_integrations::spec2::Activation {
+            package_id: "win".into(),
+            package_version: "1.0.0".into(),
+            spec_version: "2.0".into(),
+            streams: on
+                .iter()
+                .map(|(k, e)| {
+                    (k.to_string(), velox_integrations::spec2::StreamActivation { enabled: *e, ..Default::default() })
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_windows_package_is_refused_on_a_linux_policy() {
+        use velox_integrations::spec2::Os::*;
+        let p = os_pkg(&[Windows], &[("events", &[], true)]);
+        let e = check_stream_os(&p, &os_act(&[("events", true)]), &[Linux]).unwrap_err();
+        assert!(e.contains("package win") && e.contains("stream events") && e.contains("windows") && e.contains("linux"), "{e}");
+        assert!(check_stream_os(&p, &os_act(&[("events", true)]), &[Windows]).is_ok());
+        // one matching agent among several is enough
+        assert!(check_stream_os(&p, &os_act(&[("events", true)]), &[Linux, Windows]).is_ok());
+    }
+
+    #[test]
+    fn a_mixed_package_saves_with_only_the_matching_streams_on() {
+        use velox_integrations::spec2::Os::*;
+        let p = os_pkg(&[Linux, Windows], &[("journal", &[Linux], false), ("evtx", &[Windows], false)]);
+        // matching on, the other off: fine
+        assert!(check_stream_os(&p, &os_act(&[("journal", true), ("evtx", false)]), &[Linux]).is_ok());
+        // the non-matching one enabled explicitly: refused, and it names the stream
+        let e = check_stream_os(&p, &os_act(&[("journal", true), ("evtx", true)]), &[Linux]).unwrap_err();
+        assert!(e.contains("stream evtx"), "{e}");
+        // absent from the activation falls back to the package default
+        let p2 = os_pkg(&[Linux, Windows], &[("evtx", &[Windows], true)]);
+        assert!(check_stream_os(&p2, &os_act(&[]), &[Linux]).is_err());
+        assert!(check_stream_os(&p2, &os_act(&[("evtx", false)]), &[Linux]).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_policy_os_skips_the_gate() {
+        use velox_integrations::spec2::Os::*;
+        let p = os_pkg(&[Windows], &[("events", &[], true)]);
+        assert!(check_stream_os(&p, &os_act(&[("events", true)]), &[]).is_ok());
+    }
+
+    #[test]
+    fn a_stream_os_overrides_the_packages() {
+        use velox_integrations::spec2::Os::*;
+        // package says windows, the stream narrows to linux: runs on linux
+        let p = os_pkg(&[Linux, Windows], &[("s", &[Linux], true)]);
+        assert!(check_stream_os(&p, &os_act(&[("s", true)]), &[Linux]).is_ok());
+        assert!(check_stream_os(&p, &os_act(&[("s", true)]), &[Windows]).is_err());
+    }
 
     /// Every Mesh call is about the deployment the scope minted (ADR-072 §2):
     /// the pair comes off the `Deployment`, and a request body that tries to
