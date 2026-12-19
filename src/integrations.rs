@@ -135,18 +135,28 @@ async fn install_backend(
                 .error_for_status()
                 .context("ingest pipeline rejected")?;
         }
-        if let Some(body) = index_template {
-            let json: serde_json::Value =
-                serde_json::from_str(body).context("index-template.json is not valid JSON")?;
-            c.put(format!("{base}/_index_template/{name}"))
-                .basic_auth(&u, Some(&p))
-                .json(&json)
-                .send()
-                .await
-                .context("creating index template")?
-                .error_for_status()
-                .context("index template rejected")?;
-        }
+        // Every family is alias-fronted (ADR-076, #201): the template carries
+        // `rollover_alias` (a package without a template gets a bare one), the
+        // write alias is bootstrapped before any collector writes, and a
+        // legacy concrete `<name>` is converted in place.
+        let mut json: serde_json::Value = match index_template {
+            Some(body) => {
+                serde_json::from_str(body).context("index-template.json is not valid JSON")?
+            }
+            None => crate::index_family::bare_template(name),
+        };
+        crate::index_family::with_rollover_alias(&mut json, name);
+        c.put(format!("{base}/_index_template/{name}"))
+            .basic_auth(&u, Some(&p))
+            .json(&json)
+            .send()
+            .await
+            .context("creating index template")?
+            .error_for_status()
+            .context("index template rejected")?;
+        crate::index_family::ensure_write_alias(&c, &base, (&u, &p), name)
+            .await
+            .with_context(|| format!("bootstrapping the write alias {name}"))?;
     }
 
     // Saved objects into the deployment's own Dashboards tenant (best-effort,
@@ -353,6 +363,20 @@ pub async fn teardown_backend(deployment: &Deployment, pkg: &Package, version: &
         .map(|o| (o.id, o.kind))
         .collect();
     teardown_os(deployment, &pkg.manifest.teardown, &legacy_kinds).await;
+    // The bare template an input without one of its own got (#201); not part
+    // of the declared inventory, so it is removed here.
+    let base = crate::recipes::os_base(deployment);
+    if let Ok(c) = crate::recipes::http() {
+        let (u, p) = crate::k8s::admin_creds(deployment).await;
+        for i in pkg.inputs().iter().filter(|i| i.index_template.is_none()) {
+            let name = velox_integrations::input_artifact_name(pkg, i, version);
+            let _ = c
+                .delete(format!("{base}/_index_template/{name}"))
+                .basic_auth(&u, Some(&p))
+                .send()
+                .await;
+        }
+    }
     Ok(())
 }
 
