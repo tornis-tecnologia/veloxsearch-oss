@@ -86,6 +86,7 @@ pub mod build_info;
 pub mod access;
 
 #[cfg(feature = "ssr")]
+pub mod index_family;
 pub mod profiles;
 
 // ADR-062: the installation's default retention per purpose, and the

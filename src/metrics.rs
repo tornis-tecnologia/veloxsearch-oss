@@ -474,24 +474,9 @@ async fn ensure_metrics_index(deployment: &Deployment) -> Result<()> {
         .error_for_status()
         .context("metrics index template rejected")?;
 
-    // (3) Bootstrap the write index once. The alias must carry exactly one
-    // `is_write_index` for both indexing and ISM rollover to target it.
-    let has_alias = c
-        .get(format!("{base}/_alias/{alias}"))
-        .basic_auth(&u, Some(&p))
-        .send()
-        .await
-        .context("checking metrics alias")?
-        .status()
-        .is_success();
-    if !has_alias {
-        let _ = c
-            .put(format!("{base}/{alias}-000001"))
-            .basic_auth(&u, Some(&p))
-            .json(&json!({ "aliases": { alias.clone(): { "is_write_index": true } } }))
-            .send()
-            .await;
-    }
+    // (3) Bootstrap the write index once (shared with the integration and
+    // recipe families, #201): `<alias>-000001` behind a write alias.
+    crate::index_family::ensure_write_alias(&c, &base, (&u, &p), &alias).await?;
     Ok(())
 }
 
