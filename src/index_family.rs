@@ -265,16 +265,26 @@ mod tests {
 
     #[test]
     fn an_existing_alias_is_left_alone() {
-        let f = Found { alias: true, ..Found::default() };
+        let f = Found {
+            alias: true,
+            ..Found::default()
+        };
         assert_eq!(plan(f), Plan::Nothing);
     }
 
     #[test]
     fn a_legacy_concrete_index_is_migrated_in_place() {
-        let f = Found { concrete: true, ..Found::default() };
+        let f = Found {
+            concrete: true,
+            ..Found::default()
+        };
         assert_eq!(plan(f), Plan::Migrate { clone: true });
         // A previous attempt got as far as the clone: do not clone again.
-        let f = Found { concrete: true, first: true, ..Found::default() };
+        let f = Found {
+            concrete: true,
+            first: true,
+            ..Found::default()
+        };
         assert_eq!(plan(f), Plan::Migrate { clone: false });
         let s = swap_body("a");
         assert_eq!(s["actions"][0]["remove_index"]["index"], "a");
