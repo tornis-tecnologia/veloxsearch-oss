@@ -725,7 +725,8 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
     try {
       await onSave({
         name: d.id, size, purpose: d.purpose,
-        nodes: String(d.node_count || preset.nodes),
+        // The hot pool's own count (ADR-077): `node_count` sums every pool.
+        nodes: String(d.hot_replicas || preset.nodes),
         memory: mem, disk, config: extra,
         monitors: (d.monitors || []).join(","),
       });

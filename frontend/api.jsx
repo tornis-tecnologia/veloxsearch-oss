@@ -381,6 +381,10 @@ function adaptDeployment(cs) {
     // "3/3 all ready" and "0/3" and "6/3" ended up on one screen at one moment.
     // `node_count` survives only as the name the views already use.
     node_count: cs.nodes_desired || cs.replicas || 0,
+    // The HOT pool's replicas — what the edit form sizes and a save sends
+    // (ADR-077). Not `node_count`: on a deployment with more than one pool
+    // that is every pool's sum, and sending it would scale `nodes` to it.
+    hot_replicas: cs.replicas || 0,
     nodes_ready: cs.nodes_ready ?? 0,
     nodes_desired: cs.nodes_desired || cs.replicas || 0,
     mem: cs.memory || "",
