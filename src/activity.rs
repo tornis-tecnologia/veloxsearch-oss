@@ -385,7 +385,8 @@ pub struct ActivityInput {
     /// StatefulSet `readyReplicas`.
     pub nodes_ready: i32,
     /// How many nodes the deployment is SUPPOSED to have —
-    /// `spec.nodePools[0].replicas`, the number the user chose.
+    /// the sum of `spec.nodePools[*].replicas` (ADR-077), the number the user
+    /// chose.
     ///
     /// Deliberately not the StatefulSet's `.status.replicas`: the operator
     /// creates the StatefulSet with **one** replica and scales it up, so during
@@ -575,7 +576,8 @@ pub fn nodes_settled_of(i: &ActivityInput) -> bool {
 ///
 /// The clamp is the fix for `6/3` (issue #131). The two numbers come from two
 /// different objects — `readyReplicas` off the live StatefulSet, the total off
-/// `spec.nodePools[0].replicas` on the CR — and nothing in Kubernetes keeps
+/// `spec.nodePools[*].replicas` on the CR, summed over the pools (ADR-077) —
+/// and nothing in Kubernetes keeps
 /// them in step. They diverge for a whole legitimate reason: the operator
 /// refuses to reconcile the node pool while health is not green, so a
 /// deployment that was scaled down (or is mid-roll on a cluster that will not
@@ -903,7 +905,7 @@ mod tests {
     /// the deployment would be declared finished with two nodes missing.
     ///
     /// `nodes_desired` is therefore the SPEC's replica count, and `k8s.rs`
-    /// feeds it from `spec.nodePools[0].replicas`.
+    /// feeds it from the sum of `spec.nodePools[*].replicas` (ADR-077).
     #[test]
     fn a_statefulset_scaled_only_partway_is_never_settled() {
         let scaling_up = ActivityInput {
