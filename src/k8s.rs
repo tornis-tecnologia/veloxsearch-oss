@@ -1171,8 +1171,17 @@ pub async fn create_cluster(
     // ADR-077: the form sizes the hot pool; every other pool the CR holds is
     // restated as read. A new deployment (or a CR with no pools yet) gets the
     // one-pool legacy topology, exactly what it rendered before.
+    // A tiered deployment's hot pool keeps the CPU it was created with (from
+    // its memory, ADR-077 amendment 1): the size preset is all the form knows,
+    // and restating it would restart every hot node on a no-change save.
+    let keep_cpu = carried(crate::tiers::ANNOTATION).is_some();
     let topology = match existing_topology {
-        Some(t) => t.with_hot(replicas, &disk, &mem, s.cpu_req, s.cpu_lim),
+        Some(t) => t.with_hot(
+            replicas,
+            &disk,
+            &mem,
+            (!keep_cpu).then_some((s.cpu_req, s.cpu_lim)),
+        ),
         None => crate::topology::Topology::legacy(replicas, &disk, &mem, s.cpu_req, s.cpu_lim),
     };
     let mut spec = cluster_spec(
@@ -8208,7 +8217,7 @@ mod tests {
         let topology = crate::topology::Topology::from_cr(&cr)
             .unwrap()
             .unwrap()
-            .with_hot(4, "30Gi", "4Gi", "500m", "2");
+            .with_hot(4, "30Gi", "4Gi", Some(("500m", "2")));
         let spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
@@ -8271,7 +8280,7 @@ mod tests {
         let topology = crate::topology::Topology::from_cr(&cr)
             .unwrap()
             .unwrap()
-            .with_hot(3, "30Gi", "4Gi", "500m", "2");
+            .with_hot(3, "30Gi", "4Gi", Some(("500m", "2")));
         let mut spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
