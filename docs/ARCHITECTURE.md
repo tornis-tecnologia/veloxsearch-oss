@@ -58,6 +58,7 @@ wire format can be reasoned about without dragging in kube-rs.
 | `capacity.rs`, `profiles.rs`, `metrics.rs`, `telemetry.rs`, `discovery.rs` | Sizing, cluster capacity, health sampling, discovery of existing telemetry |
 | `snapshot.rs`, `upgrade.rs`, `activity.rs`, `provisioning.rs`, `version_feed.rs` | Day-2: snapshots, version upgrades, "is it settled?", deferred provisioning work |
 | `topology.rs` | A deployment's node pools as a typed set (ADR-077): parse `spec.nodePools`, render it back, map a pod to its pool; a save carries every pool it does not edit |
+| `tiers.rs` | The hot/warm/cold tier rules (ADR-077 amendment 1): lifecycle days, RAM:disk ratios, CPU from memory, minimum nodes, the dedicated-masters rule; served to the wizard by `GET /api/tier_defaults` |
 | `access.rs` | How users reach dashboards (port-forward vs. ingress), read from a ConfigMap |
 | `bin/velox.rs` | The `velox` operator CLI (`velox init`) |
 

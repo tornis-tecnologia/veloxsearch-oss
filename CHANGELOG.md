@@ -9,6 +9,15 @@ are called out explicitly.
 ## [Unreleased]
 
 ### Added
+- **Hot/warm/cold data tiers at create** (ADR-077 amendment 1, #291). For an
+  observability or security deployment, the wizard's size step can switch to
+  three tiers, each with its own nodes (at least 3 / 2 / 2), memory, disk (at
+  most 1:32 / 1:256 / 1:1500 RAM:disk) and CPU (derived from memory unless
+  set), and a lifecycle of 3 / 7 / 14 days by default: indices move hot →
+  warm (read-only, merged, backed up) → cold, and are deleted at the end of
+  cold; the total is the deployment's retention. New indices start on the hot
+  tier. Above 5 OpenSearch nodes a deployment gets 3 dedicated masters, so
+  every tiered one has them. `GET /api/tier_defaults` serves the rules.
 - **Event normalization for Velox Mesh packages (OpenTelemetry + OCSF).** A
   Spec 2.0 stream may declare `schema: {family: otel|ocsf, ocsf_classes}`
   (registry spec §16). A normalized stream writes to

@@ -86,3 +86,53 @@ bounds the design:
   deleting its nodes.
 - The capacity planner's per-preset arithmetic (ADR-016's three nodes) stays as it is
   until the wizard offers pools; it then sums the pools.
+
+## Amendment 1 — tiers at create (PR3, issue #291)
+
+What decision 5 and 6 became in code, and the rules the implementation had to add.
+
+1. **The rules are one pure module, `src/tiers.rs`.** Lifecycle days, RAM:disk
+   ratios, CPU from memory, the per-tier minimum nodes and the masters rule live
+   there; `GET /api/tier_defaults` serves the same values, so the wizard refuses
+   exactly what `api::parse_tiers` would.
+2. **Minimum nodes: hot 3, warm 2, cold 2.** An index keeps one replica, and a
+   replica is only placed on a second node *of the same tier*; one warm node would
+   leave every warm index yellow. So every tiered deployment has at least 7
+   OpenSearch nodes, and therefore always gets the 3 dedicated masters (fixed at
+   2Gi memory and 5Gi disk until PR4 makes them editable). The tiered `nodes`,
+   `warm` and `cold` pools are then `["data","ingest"]`, `["data"]`, `["data"]`.
+3. **The lifecycle is stamped on the CR** as `veloxsearch.ai/tiers`
+   (`hot=3d,warm=7d,cold=14d`) — the ADR-041/062 pattern: the intent lives on the
+   CR, never in memory — and carried by every apply like the retention keys. Its
+   total is stamped as the retention, source `override`. A request whose
+   `retention_days` differs from the total is refused.
+4. **The ISM policy keeps the id `velox-retention`.** `hot` (allocation to
+   `temp: hot` without waiting, rollover) → `warm` at the hot days (allocation,
+   read-only, force-merge to one segment, the snapshot the flat policy takes) →
+   `cold` at hot + warm (allocation) → `delete` at the total. Drift is judged on
+   every transition, in order, so 3/7/14 and 4/6/14 (same total) differ, and the
+   fields OpenSearch adds on a GET do not.
+5. **New indices start on the hot tier.** The shard balancer equalises shard
+   counts, so an index with no `temp` requirement lands on the emptiest node —
+   a warm or cold one. Three mechanisms, all idempotent: a catch-all legacy
+   template `velox-tier-hot` (`*`, order 0) for every index no composable template
+   claims; a sweep, at every profile apply, that requires `temp: hot` on every
+   non-system index that has no tier yet; and `tiers::pin_hot` on the composable
+   templates velox writes itself on a tiered deployment (integration packages,
+   the `velox-metrics-<deployment>` series), since a matching composable template
+   shadows every legacy one.
+6. **A save keeps a tiered deployment's tiers.** The hot pool keeps the CPU it was
+   created with (`Topology::with_hot(.., None)`): the size preset the edit form
+   sends would otherwise rewrite it and restart every hot node. A purpose change
+   to `search` is refused; observability ↔ security keeps the lifecycle rather
+   than resetting the retention to the purpose's default.
+7. **The retention actions leave a tiered deployment alone.** "Apply the default to
+   existing deployments" skips it (outcome `tiered`); "reset to default" is
+   refused — either would write a flat policy over the tiered one. The retention
+   status reports the lifecycle and no default to reset to.
+8. **Not in this amendment (follow-ups):** the OTel stack's own policies stay flat
+   (hot until deleted at the total); templates the Mesh / Spec 2.0 backend writes
+   are not pinned, and their indices are only moved by the sweep at the next
+   profile apply (a periodic sweep would close that); the tier days cannot be
+   edited after create.
+
