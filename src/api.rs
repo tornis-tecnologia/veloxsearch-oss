@@ -2635,6 +2635,7 @@ mod server {
             || msg.contains("names no OpenSearch endpoint")
             || msg.contains("names no Velox Mesh endpoint")
             || msg.contains("is not configured on this deployment")
+            || msg.contains("turn the stream off")
         {
             ApiError::bad_request(msg)
         } else {

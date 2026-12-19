@@ -288,7 +288,7 @@ function pluginFields(plugin) {
 
 /* ---------- the dialog ---------- */
 
-function AddPackageDialog({ open, onClose, lang, d, item, policies, agentsByPolicy, fixedPolicy, editing: editingProp, fbFloor, onDone, onToast }) {
+function AddPackageDialog({ open, onClose, lang, d, item, policies, agentsByPolicy, osByPolicy, fixedPolicy, editing: editingProp, fbFloor, onDone, onToast }) {
   const t = STR[lang] || STR.pt;
   const [pkg, setPkg] = useState(null);
   const [pkgErr, setPkgErr] = useState(null);
@@ -348,6 +348,9 @@ function AddPackageDialog({ open, onClose, lang, d, item, policies, agentsByPoli
   const canNew = !!settings && osEps.length > 0 && meshEps.length > 0;
   const whereReady = target && (target !== NEW_POLICY || (!!newName.trim() && !!newOs && !!newMesh));
   const policyName = target === NEW_POLICY ? slug(newName) : target;
+  // (#207) The OSes of the target policy's agents; unknown = nothing is blocked.
+  const pOs = (target !== NEW_POLICY && osByPolicy && osByPolicy[target]) || [];
+  const osBlocked = (s) => pOs.length > 0 && !(s.os && s.os.length ? s.os : ((pkg && pkg.compatibility && pkg.compatibility.os) || [])).some(o => pOs.includes(o));
   const streams = useMemo(() => (pkg ? pkg.streams.filter(s => !(fbFloor && s.since && cmpVer(fbFloor, s.since) < 0)) : []), [pkg, fbFloor]);
 
   if (!open || !item) return null;
@@ -386,7 +389,7 @@ function AddPackageDialog({ open, onClose, lang, d, item, policies, agentsByPoli
     streams.forEach(s => {
       const st = form[s.id];
       if (!st) return;
-      if (!st.enabled) { out[s.id] = { enabled: false }; return; }
+      if (!st.enabled || osBlocked(s)) { out[s.id] = { enabled: false }; return; }
       any = true;
       const sa = { enabled: true, input: take(s.input.fields, st.input, s, "input", `${s.id}.input`, st) };
       if ((s.parsers || []).length) sa.parser = st.parser || "none";
@@ -502,21 +505,24 @@ function AddPackageDialog({ open, onClose, lang, d, item, policies, agentsByPoli
             const st = form[s.id];
             if (!st) return null;
             const idBase = s.id;
+            const blocked = osBlocked(s);
+            const on = st.enabled && !blocked;
             return (
-              <div key={s.id} className={`mesh-card${st.enabled ? " on" : ""}`} style={{ marginBottom: 10, cursor: "default" }} data-testid={`pkg-stream-${s.id}`} data-on={st.enabled ? "1" : "0"}>
+              <div key={s.id} className={`mesh-card${on ? " on" : ""}`} style={{ marginBottom: 10, cursor: "default" }} data-testid={`pkg-stream-${s.id}`} data-on={on ? "1" : "0"}>
                 <label style={{ display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer" }}>
-                  <input type="checkbox" checked={st.enabled} style={{ marginTop: 3 }} data-testid={`pkg-stream-toggle-${s.id}`}
+                  <input type="checkbox" checked={on} disabled={blocked} style={{ marginTop: 3 }} data-testid={`pkg-stream-toggle-${s.id}`}
                     onChange={e => setStream(s.id, x => ({ ...x, enabled: e.target.checked }))} />
                   <span style={{ minWidth: 0 }}>
                     <b>{loc(s.title, lang, s.id)}</b>
                     <span className="badge mono" style={{ marginLeft: 8 }}>{t[`pkg_signal_${s.signal}`] || s.signal}</span>
+                    {blocked && <div className="hint" data-testid={`pkg-stream-os-${s.id}`}>{t.pkg_stream_os_off.replace("{os}", (s.os && s.os.length ? s.os : pkg.compatibility.os).join(", ")).replace("{policy}", pOs.join(", "))}</div>}
                     {loc(s.description, lang, "") && <div className="hint">{loc(s.description, lang, "")}</div>}
                     <div className="hint mono" style={{ fontSize: 11.5 }}>
                       {s.artifact ? `${t.pkg_artifact}: ${s.artifact}` : t.pkg_metrics_dest}
                     </div>
                   </span>
                 </label>
-                {st.enabled && (
+                {on && (
                   <div style={{ marginTop: 10, paddingLeft: 24 }}>
                     <FieldGroup fields={s.input.fields} values={st.input} stream={s} lang={lang} t={t} errors={errors}
                       idBase={`${idBase}.input`} storedSecrets={st.storedSecrets} scope="input" fbFloor={fbFloor}
@@ -648,6 +654,12 @@ function AgentCatalogue({ d, lang, mesh, locked, onToast, onChanged }) {
   const policies = (mesh && mesh.policies) || [];
   const agentsByPolicy = {};
   ((mesh && mesh.agents) || []).forEach(a => { if (a.policy_id && a.status !== "unenrolled") agentsByPolicy[a.policy_id] = (agentsByPolicy[a.policy_id] || 0) + 1; });
+  // (#207) The OSes each policy's agents report, in the package spec's names.
+  const osByPolicy = {};
+  ((mesh && mesh.agents) || []).forEach(a => {
+    const o = ((a.attributes || {})["velox.os"] || "").replace("macos", "darwin");
+    if (a.policy_id && a.status !== "unenrolled" && o) { const l = (osByPolicy[a.policy_id] = osByPolicy[a.policy_id] || []); if (!l.includes(o)) l.push(o); }
+  });
   // The oldest Fluent Bit among the deployment's agents: fields and streams
   // newer than it are hidden (spec §5). Unknown agents gate nothing.
   const fbFloor = ((mesh && mesh.agents) || [])
@@ -691,7 +703,7 @@ function AgentCatalogue({ d, lang, mesh, locked, onToast, onChanged }) {
   return (
     <div data-testid="agent-catalogue" style={{ marginTop: 22 }}>
       <AddPackageDialog open={!!dialog} onClose={() => setDialog(null)} lang={lang} d={d} item={dialog && dialog.item}
-        policies={policies} agentsByPolicy={agentsByPolicy} fixedPolicy={dialog && dialog.policy} fbFloor={fbFloor}
+        policies={policies} agentsByPolicy={agentsByPolicy} osByPolicy={osByPolicy} fixedPolicy={dialog && dialog.policy} fbFloor={fbFloor}
         onToast={onToast} onDone={() => { setTick(x => x + 1); onChanged && onChanged(); }} />
       <div className="section-title" style={{ justifyContent: "space-between" }}>
         <span>{t.pkg_section_h} <span className="tab-count">{items.filter(p => p.policies.length).length}/{items.length}</span></span>
