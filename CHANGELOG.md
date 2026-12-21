@@ -9,6 +9,15 @@ are called out explicitly.
 ## [Unreleased]
 
 ### Added
+- **Availability zones at create** (ADR-077 amendment 2). On a cluster with 2
+  or more servers, the console admin picks in the wizard how many servers a
+  deployment spreads over (1 to 3; 3 by default from 3 servers). Node counts
+  become per zone and every pool — data tiers and dedicated masters — spreads
+  over that many servers, with each OpenSearch node told its server and shard
+  allocation awareness on, so a replica never shares a server with its
+  primary. Exactly 2 servers warns about the master quorum. A single-server
+  cluster sees no choice and creates exactly what it did before; tenants get
+  one zone. `GET /api/cluster_capacity` gains `servers`.
 - **Hot/warm/cold data tiers at create** (ADR-077 amendment 1, #291). The
   wizard's size step is one card per tier: hot is always there (a preset or a
   custom size, and its node count); for an observability or security

@@ -11140,6 +11140,71 @@ mod tests {
         assert_eq!(a["veloxsearch.ai/retention-source"], "override");
     }
 
+    /// The live check of ADR-077 amendment 2 (a throwaway multi-server
+    /// cluster, never a real one): the admin Secret and the
+    /// `OpenSearchCluster` a create of hot 1 + warm 1 per zone over 3 zones
+    /// applies — the same pure pieces `create_cluster` uses, no cluster call.
+    /// `VELOX_DUMP_NAMESPACE=… VELOX_DUMP_PASSWORD=… cargo test --lib -- \
+    /// --ignored --nocapture dump_zoned_cr`, then `kubectl apply -f` the JSON
+    /// between the markers. The password comes from the environment so no
+    /// credential is compiled in; Dashboards is held at zero.
+    #[test]
+    #[ignore]
+    fn dump_zoned_cr() {
+        let ns = std::env::var("VELOX_DUMP_NAMESPACE").expect("set VELOX_DUMP_NAMESPACE");
+        let pw = std::env::var("VELOX_DUMP_PASSWORD").expect("set VELOX_DUMP_PASSWORD");
+        let name = "zones-probe";
+        let tier = |memory: &str, disk: &str| crate::topology::TierSize {
+            nodes: 3, // 1 per zone × 3, as api::parse_tiers hands it over
+            memory: memory.into(),
+            disk: disk.into(),
+            cpu: Some(("500m".into(), "1".into())),
+        };
+        let set = crate::topology::TierSet {
+            hot: tier("1Gi", "5Gi"),
+            warm: Some(tier("1Gi", "10Gi")),
+            cold: None,
+        };
+        let zones = zones_for_apply(None, 3);
+        let mut general = serde_json::json!({
+            "serviceName": name,
+            "version": versions_of(None).0,
+            "httpPort": 9200,
+            "setVMMaxMapCount": true,
+        });
+        general["additionalConfig"] =
+            serde_json::Value::Object(zoned_additional_config(Default::default(), zones));
+        let topology = crate::topology::Topology::tiered(&set).with_zones(zones, name);
+        let spec = cluster_spec(
+            name,
+            general,
+            dashboards_spec(&versions_of(None).1, 0),
+            topology.render(&node_persistence(false)),
+        );
+        let list = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [
+                {
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": { "name": admin_secret_name(name), "namespace": ns },
+                    "stringData": { "username": ADMIN_USER, "password": pw }
+                },
+                {
+                    "apiVersion": "opensearch.org/v1",
+                    "kind": "OpenSearchCluster",
+                    "metadata": { "name": name, "namespace": ns },
+                    "spec": spec
+                }
+            ]
+        });
+        println!(
+            "---8<---\n{}\n---8<---",
+            serde_json::to_string_pretty(&list).unwrap()
+        );
+    }
+
     fn zoned_cr(zones: u32) -> serde_json::Value {
         let pools = crate::topology::Topology::untiered(3, "5Gi", "2Gi", "500m", "1")
             .with_zones(zones, "logs")
