@@ -1,24 +1,32 @@
 // Copyright (C) 2026 Tornis Desenvolvimento
 // SPDX-License-Identifier: AGPL-3.0-only
 /* ============================================================
-   Data tiers on the wizard's size step (ADR-077 amendment 1, #291).
+   The wizard's size step as tier cards (ADR-077 amendment 1, #291).
 
-   A toggle turns the size cards into three rows — hot, warm, cold — each
-   with nodes, memory, disk and CPU, plus the lifecycle (days per tier; the
-   index is deleted at the end of cold). Every number and rule comes from
-   GET /api/tier_defaults, the same values `api::parse_tiers` checks, so the
-   form refuses exactly what the server would. Until that answers, the
-   fallback below (a copy of `tiers::defaults()`) keeps the form usable.
+   One card per data tier, the way the managed offerings lay it out: hot is
+   always there (it is the `nodes` pool every deployment has); warm and cold
+   start collapsed behind "+ Add capacity" and each can be added or removed on
+   its own. A deployment with hot alone is untiered — today's create, flat
+   retention, no tier attribute — so the default path sends exactly what it
+   always sent. With warm or cold added, each present tier gets its days and
+   the index is deleted at the end of the last one.
 
-   Disk follows memory × the tier's default ratio until the person edits it;
-   CPU, left empty, is derived on the server from memory (the placeholder
-   shows what it will be).
+   Every number and rule comes from GET /api/tier_defaults, the same values
+   `api::parse_tiers` checks, so the form refuses exactly what the server
+   would. Until that answers, the fallback below (a copy of
+   `tiers::defaults()`) keeps the form usable.
+
+   Sizes: hot picks one of the server's presets or "Custom" (memory, disk, the
+   extra settings and — tiered only — CPU). Warm and cold pick a rung of a
+   memory ladder whose disk is memory × the tier's default ratio, or "Custom"
+   (memory, disk up to the maximum ratio, CPU). CPU left empty is derived on
+   the server from memory; the placeholder shows what it will be.
    ============================================================ */
 import React from "react";
 import { STR } from "./i18n.jsx";
-import { Field, fmtQty } from "./ui.jsx";
+import { Field, Btn, Icon, fmtQty } from "./ui.jsx";
 
-const TIERS = ["hot", "warm", "cold"];
+const COLD_TIERS = ["warm", "cold"];
 const GiB = 1024 ** 3;
 const MiB = 1024 ** 2;
 
@@ -34,6 +42,14 @@ export const TIER_DEFAULTS_FALLBACK = {
   masters: { above: 5, count: 3, memory: "2Gi", disk: "5Gi", gb_per_vcpu: 4 },
 };
 
+/** The warm/cold size ladder: memory per node, GiB. */
+export const LADDER_GIB = [2, 4, 8, 16, 32];
+export const CUSTOM = "custom";
+
+/** CPU limit of each hot preset — keep in sync with `k8s::sizing`'s
+ *  `cpu_lim` (the presets endpoint does not carry it). */
+export const PRESET_CPU = { small: "1", medium: "2", large: "2" };
+
 // The same parser the wizard uses for capacity: "2Gi" → bytes; 0 = invalid.
 export function qtyBytes(q) {
   const m = String(q || "").trim().match(/^([\d.]+)\s*(Gi|Mi|Ki|Ti|G|M|K|T|g|m|k)?$/);
@@ -43,6 +59,8 @@ export function qtyBytes(q) {
 }
 
 const rule = (defaults, tier) => defaults.tiers.find(r => r.tier === tier);
+const fill = (s, ...a) => a.reduce((acc, v, i) => acc.replaceAll(`{${i}}`, String(v)), s);
+const int = v => (/^\d+$/.test(String(v ?? "").trim()) ? parseInt(v, 10) : NaN);
 
 function cpuQty(millis) {
   return millis % 1000 === 0 ? String(millis / 1000) : `${millis}m`;
@@ -63,175 +81,341 @@ export function derivedCpu(memory, gbPerVcpu, minMillis) {
   return cpuQty(Math.max(minMillis, Math.floor((mib * 1000) / (1024 * gbPerVcpu))));
 }
 
+/** The CPU limit a request implies (the server doubles the request). */
+function cpuLimit(request) {
+  const m = cpuMillis(request);
+  return m && !Number.isNaN(m) ? cpuQty(m * 2) : "";
+}
+
 function diskFor(memory, ratio) {
   const gib = qtyBytes(memory) / GiB;
   return gib ? `${Math.round(gib * ratio)}Gi` : "";
 }
 
-/** The editor's starting state: each tier at its minimum nodes, the size
- *  preset's memory, disk from the default ratio. */
-export function initialTiers(defaults, memory) {
-  const rows = {};
-  TIERS.forEach(t => {
-    const r = rule(defaults, t);
-    rows[t] = { nodes: String(r.min_nodes), memory, disk: diskFor(memory, r.default_ratio), cpu: "", diskEdited: false };
-  });
-  const d = defaults.lifecycle;
-  return { ...rows, days: { hot: String(d.hot), warm: String(d.warm), cold: String(d.cold) } };
+/** The size step's starting state: hot alone (warm and cold not added) and
+ *  hot's days for when one is. */
+export function initialTiers(defaults) {
+  return { warm: null, cold: null, days: { hot: String(defaults.lifecycle.hot ?? 3) } };
 }
 
-export function tierNodes(tiers) {
-  return TIERS.reduce((n, t) => n + (parseInt(tiers[t].nodes, 10) || 0), 0);
+/** Add warm or cold at its minimum nodes, the ladder's first rung, and its
+ *  default days. */
+export function addTier(tiers, t, defaults) {
+  const r = rule(defaults, t);
+  const memory = `${LADDER_GIB[0]}Gi`;
+  const days = defaults.lifecycle[t] ?? (t === "warm" ? 7 : 14);
+  return {
+    ...tiers,
+    [t]: { nodes: String(r.min_nodes), size: memory, memory, disk: diskFor(memory, r.default_ratio), cpu: "" },
+    days: { ...tiers.days, [t]: String(days) },
+  };
+}
+
+/** Remove a tier and its days: a removed tier sends neither. */
+export function removeTier(tiers, t) {
+  const days = { ...tiers.days };
+  delete days[t];
+  return { ...tiers, [t]: null, days };
+}
+
+export function isTiered(tiers) {
+  return !!(tiers && (tiers.warm || tiers.cold));
+}
+
+/** Every OpenSearch node the cards add up to (the masters rule counts these). */
+export function tierNodes(tiers, hot) {
+  return COLD_TIERS.reduce((n, t) => n + (tiers[t] ? int(tiers[t].nodes) || 0 : 0), int(hot.nodes) || 0);
+}
+
+export function hasMasters(tiers, hot, defaults) {
+  return tierNodes(tiers, hot) > defaults.masters.above;
 }
 
 export function tierDaysTotal(tiers) {
-  return TIERS.reduce((n, t) => n + (parseInt(tiers.days[t], 10) || 0), 0);
+  return ["hot", ...COLD_TIERS].reduce((n, t) => n + (tiers.days[t] != null ? int(tiers.days[t]) || 0 : 0), 0);
 }
 
-export function hasMasters(tiers, defaults) {
-  return tierNodes(tiers) > defaults.masters.above;
+/** `hot 3d → cold 14d` — the present tiers, in order. `days` is either the
+ *  form's (strings) or a `tiers::Lifecycle` from the server (numbers, absent
+ *  tiers absent). */
+export function lifecycleWalk(days) {
+  return ["hot", ...COLD_TIERS].filter(t => days[t] != null && days[t] !== "").map(t => `${t} ${days[t]}d`).join(" → ");
 }
 
-/** What the tiers reserve, for the capacity preview: every pool. */
-export function tierTotals(tiers, defaults) {
+/** What the cards reserve, for the capacity preview: every pool. */
+export function tierTotals(tiers, hot, defaults) {
   let mem = 0, disk = 0;
-  TIERS.forEach(t => {
-    const n = parseInt(tiers[t].nodes, 10) || 0;
-    mem += qtyBytes(tiers[t].memory) * n;
-    disk += qtyBytes(tiers[t].disk) * n;
-  });
-  if (hasMasters(tiers, defaults)) {
+  const add = (row) => {
+    const n = int(row.nodes) || 0;
+    mem += qtyBytes(row.memory) * n;
+    disk += qtyBytes(row.disk) * n;
+  };
+  add(hot);
+  COLD_TIERS.forEach(t => tiers[t] && add(tiers[t]));
+  if (hasMasters(tiers, hot, defaults)) {
     mem += qtyBytes(defaults.masters.memory) * defaults.masters.count;
     disk += qtyBytes(defaults.masters.disk) * defaults.masters.count;
   }
   return { mem, disk };
 }
 
-/** Per-field errors, keyed `<tier>.<field>` and `days`; empty = valid. */
-export function tierErrors(tiers, defaults, t) {
-  const f = (s, ...a) => a.reduce((acc, v, i) => acc.replaceAll(`{${i}}`, String(v)), s);
+/** Per-field errors, keyed `<tier>.<field>` and `days`; empty = valid. Hot's
+ *  node floor always holds (ADR-016); its memory, RAM:disk and CPU rules only
+ *  when a tier is added — an untiered create is sized as it always was. */
+export function tierErrors(tiers, hot, defaults, t) {
   const err = {};
-  TIERS.forEach(tier => {
+  const tiered = isTiered(tiers);
+  const check = (tier, row, sizeRules) => {
     const r = rule(defaults, tier);
-    const row = tiers[tier];
     const label = t[`tier_${tier}`];
-    const nodes = parseInt(row.nodes, 10);
-    if (!/^\d+$/.test(String(row.nodes).trim()) || nodes < r.min_nodes) {
-      err[`${tier}.nodes`] = f(t.tier_err_nodes, label, r.min_nodes);
-    }
+    const nodes = int(row.nodes);
+    if (Number.isNaN(nodes) || nodes < r.min_nodes) err[`${tier}.nodes`] = fill(t.tier_err_nodes, label, r.min_nodes);
+    if (!sizeRules) return;
     const mem = qtyBytes(row.memory);
-    if (!mem || mem < GiB || mem > 62 * GiB) err[`${tier}.memory`] = f(t.tier_err_mem, label);
+    if (!mem || mem < GiB || mem > 62 * GiB) err[`${tier}.memory`] = fill(t.tier_err_mem, label);
     const disk = qtyBytes(row.disk);
-    if (!disk) err[`${tier}.disk`] = f(t.tier_err_disk_bad, label);
+    if (!disk) err[`${tier}.disk`] = fill(t.tier_err_disk_bad, label);
     else if (mem && Math.floor(disk / MiB) > Math.floor(mem / MiB) * r.max_ratio) {
-      err[`${tier}.disk`] = f(t.tier_err_disk, label, r.max_ratio, `${Math.floor((mem / GiB) * r.max_ratio)}Gi`);
+      err[`${tier}.disk`] = fill(t.tier_err_disk, label, r.max_ratio, `${Math.floor((mem / GiB) * r.max_ratio)}Gi`);
     }
     const cpu = cpuMillis(row.cpu);
     if (cpu !== null && (Number.isNaN(cpu) || cpu < defaults.min_cpu_millis)) {
-      err[`${tier}.cpu`] = f(t.tier_err_cpu, label, cpuQty(defaults.min_cpu_millis));
+      err[`${tier}.cpu`] = fill(t.tier_err_cpu, label, cpuQty(defaults.min_cpu_millis));
     }
-  });
-  const days = TIERS.map(x => tiers.days[x]);
-  if (days.some(d => !/^\d+$/.test(String(d).trim()) || +d < 1) || tierDaysTotal(tiers) > defaults.max_days) {
-    err.days = f(t.tier_err_days, defaults.max_days);
+  };
+  check("hot", hot, tiered);
+  COLD_TIERS.forEach(tier => tiers[tier] && check(tier, tiers[tier], true));
+  if (tiered) {
+    const present = ["hot", ...COLD_TIERS].filter(x => x === "hot" || tiers[x]);
+    if (present.some(x => !(int(tiers.days[x]) >= 1)) || tierDaysTotal(tiers) > defaults.max_days) {
+      err.days = fill(t.tier_err_days, defaults.max_days);
+    }
   }
   return err;
 }
 
-/** The `ClusterReq.tiers` wire shape. */
-export function tiersPayload(tiers) {
+/** The `ClusterReq.tiers` wire shape: hot, and only the tiers added — their
+ *  sizes and their days. */
+export function tiersPayload(tiers, hot) {
   const row = r => ({
-    nodes: parseInt(r.nodes, 10), memory: r.memory.trim(), disk: r.disk.trim(),
-    cpu: r.cpu.trim() || null,
+    nodes: int(r.nodes), memory: String(r.memory).trim(), disk: String(r.disk).trim(),
+    cpu: String(r.cpu || "").trim() || null,
   });
-  return {
-    hot: row(tiers.hot), warm: row(tiers.warm), cold: row(tiers.cold),
-    days: { hot: +tiers.days.hot, warm: +tiers.days.warm, cold: +tiers.days.cold },
-  };
+  const out = { hot: row(hot), days: { hot: int(tiers.days.hot) } };
+  COLD_TIERS.forEach(t => {
+    if (tiers[t]) {
+      out[t] = row(tiers[t]);
+      out.days[t] = int(tiers.days[t]);
+    }
+  });
+  return out;
 }
 
 /** One line per pool, for the summary and the review. */
-export function tierLines(tiers, defaults, lang) {
-  const lines = TIERS.map(x => ({
-    key: x, nodes: tiers[x].nodes, memory: fmtQty(tiers[x].memory, lang), disk: fmtQty(tiers[x].disk, lang),
-  }));
-  if (hasMasters(tiers, defaults)) {
-    lines.push({
-      key: "masters", nodes: String(defaults.masters.count),
-      memory: fmtQty(defaults.masters.memory, lang), disk: fmtQty(defaults.masters.disk, lang),
-    });
+export function tierLines(tiers, hot, defaults, lang) {
+  const line = (key, r) => ({ key, nodes: String(r.nodes), memory: fmtQty(r.memory, lang), disk: fmtQty(r.disk, lang) });
+  const lines = [line("hot", hot)];
+  COLD_TIERS.forEach(t => tiers[t] && lines.push(line(t, tiers[t])));
+  if (hasMasters(tiers, hot, defaults)) {
+    lines.push(line("masters", { nodes: defaults.masters.count, memory: defaults.masters.memory, disk: defaults.masters.disk }));
   }
   return lines;
 }
 
-export function TiersEditor({ tiers, onChange, defaults, errors, lang }) {
-  const t = STR[lang];
-  const f = (s, ...a) => a.reduce((acc, v, i) => acc.replaceAll(`{${i}}`, String(v)), s);
-  const setRow = (tier, patch) => {
-    const row = { ...tiers[tier], ...patch };
-    // Disk follows memory until the person sets it.
-    if ("memory" in patch && !row.diskEdited) row.disk = diskFor(row.memory, rule(defaults, tier).default_ratio) || row.disk;
-    onChange({ ...tiers, [tier]: row });
-  };
-  const setDay = (tier, v) => onChange({ ...tiers, days: { ...tiers.days, [tier]: v } });
-  const masters = hasMasters(tiers, defaults);
-  const rowErrors = TIERS.flatMap(x => ["nodes", "memory", "disk", "cpu"].map(k => errors[`${x}.${k}`]).filter(Boolean));
-  const cell = (tier, field, extra = {}) => (
-    <input className={`input mono${errors[`${tier}.${field}`] ? " invalid" : ""}`} data-testid={`tier-${tier}-${field}`}
-      aria-label={`${t[`tier_${tier}`]} · ${t[`tier_col_${field}`]}`} value={tiers[tier][field]} {...extra} />
-  );
+function Err({ errors, keys }) {
+  const msgs = keys.map(k => errors[k]).filter(Boolean);
+  return msgs.map(e => <div key={e} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}>{e}</div>);
+}
+
+/** "Total: 15 GB disk · 6 GB RAM · up to 3 vCPU · 3 nodes". `cpu` is one
+ *  node's CPU limit, "" when unknown. */
+function TotalLine({ tier, row, cpu, lang, t }) {
+  const n = int(row.nodes) || 0;
+  const gib = q => fmtQty(`${(qtyBytes(q) * n) / GiB}Gi`, lang);
+  const millis = cpuMillis(cpu);
+  const cpuTotal = millis && !Number.isNaN(millis) ? cpuQty(millis * n) : "—";
   return (
-    <div className="view-enter" data-testid="tiers-editor" style={{ marginTop: 14 }}>
-      <table className="dtable tier-table" style={{ width: "100%" }}>
-        <thead>
-          <tr>
-            <th>{t.tier_col_tier}</th><th>{t.tier_col_nodes}</th><th>{t.tier_col_memory}</th>
-            <th>{t.tier_col_disk}</th><th>{t.tier_col_cpu}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {TIERS.map(tier => {
-            const r = rule(defaults, tier);
-            return (
-              <tr key={tier}>
-                <td className="sans"><b>{t[`tier_${tier}`]}</b></td>
-                <td>{cell(tier, "nodes", { inputMode: "numeric", onChange: e => setRow(tier, { nodes: e.target.value }) })}</td>
-                <td>{cell(tier, "memory", { onChange: e => setRow(tier, { memory: e.target.value }) })}</td>
-                <td>{cell(tier, "disk", { title: f(t.tier_disk_tip, r.max_ratio), onChange: e => setRow(tier, { disk: e.target.value, diskEdited: true }) })}</td>
-                <td>{cell(tier, "cpu", { placeholder: derivedCpu(tiers[tier].memory, r.gb_per_vcpu, defaults.min_cpu_millis), onChange: e => setRow(tier, { cpu: e.target.value }) })}</td>
-              </tr>
-            );
-          })}
-          {masters && (
-            <tr data-testid="tier-masters">
-              <td className="sans"><b>{t.tier_masters_short}</b></td>
-              <td className="mono">{defaults.masters.count}</td>
-              <td className="mono">{fmtQty(defaults.masters.memory, lang)}</td>
-              <td className="mono">{fmtQty(defaults.masters.disk, lang)}</td>
-              <td className="mono">{derivedCpu(defaults.masters.memory, defaults.masters.gb_per_vcpu, defaults.min_cpu_millis)}</td>
-            </tr>
-          )}
-        </tbody>
-      </table>
-      {rowErrors.map(e => <div key={e} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}>{e}</div>)}
-      {masters && (
-        <p className="hint" style={{ marginTop: 8 }}>
-          {f(t.tier_masters, defaults.masters.count, fmtQty(defaults.masters.memory, lang), defaults.masters.above)}
+    <p className="hint mono tier-total" data-testid={`tier-${tier}-total`}>
+      {fill(t.tier_total, gib(row.disk), gib(row.memory), cpuTotal, n)}
+    </p>
+  );
+}
+
+function DaysField({ tier, tiers, onChange, errors, t }) {
+  return (
+    <Field label={fill(t.tier_days_in, t[`tier_${tier}`])} htmlFor={`tier-days-${tier}`}>
+      <input id={`tier-days-${tier}`} className={`input${errors.days ? " invalid" : ""}`} inputMode="numeric"
+        data-testid={`tier-days-${tier}`} value={tiers.days[tier] ?? ""}
+        onChange={e => onChange({ ...tiers, days: { ...tiers.days, [tier]: e.target.value } })} />
+    </Field>
+  );
+}
+
+/** The hot card: always on. `hot` is the form's own state — `size` (a preset
+ *  key or "custom"), `nodes`, and the custom `memory`/`disk`/`cpu`/`extra`
+ *  with the resolved `heap` — owned by `CreateView` so an untiered create
+ *  keeps sending today's fields. */
+export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, defaults, errors, lang }) {
+  const t = STR[lang];
+  const custom = hot.size === CUSTOM;
+  const r = rule(defaults, "hot");
+  const preset = k => presets[k] || {};
+  const option = k => fill(t.tier_option, fmtQty(preset(k).disk, lang), fmtQty(preset(k).mem, lang), PRESET_CPU[k] || "—");
+  const derived = derivedCpu(hot.memory, r.gb_per_vcpu, defaults.min_cpu_millis);
+  // Untiered custom keeps the preset's CPU on the server; tiered derives it.
+  const cpuShown = !custom ? PRESET_CPU[hot.size] || ""
+    : tiered ? cpuLimit(hot.cpu.trim() || derived)
+    : PRESET_CPU[hot.preset] || "";
+  return (
+    <div className="tier-card" data-testid="tier-card-hot">
+      <div className="tier-card-head">
+        <b>{t.tier_hot_title}</b>
+        <span className="hint">{t.tier_hot_desc}</span>
+      </div>
+      <div className="tier-card-grid">
+        <Field label={t.tier_size} htmlFor="tier-hot-size">
+          <select id="tier-hot-size" className="select" data-testid="tier-hot-size" value={hot.size}
+            onChange={e => onHot({ size: e.target.value })}>
+            {Object.keys(presets).map(k => (
+              <option key={k} value={k}>{(t[`size_${k}`] || preset(k).label)} · {option(k)}</option>
+            ))}
+            <option value={CUSTOM} data-testid="size-advanced">{t.tier_custom}</option>
+          </select>
+        </Field>
+        <Field label={t.tier_nodes} htmlFor="tier-hot-per-zone">
+          <input id="tier-hot-per-zone" className={`input mono${errors["hot.nodes"] ? " invalid" : ""}`} inputMode="numeric"
+            data-testid="tier-hot-per-zone" value={hot.nodes} onChange={e => onHot({ nodes: e.target.value })} />
+        </Field>
+        {tiered && <DaysField tier="hot" tiers={tiers} onChange={onTiers} errors={errors} t={t} />}
+      </div>
+      {!custom && fit && int(hot.nodes) === 3 && (
+        <p className="hint" style={{ margin: "4px 0 0" }}>
+          {fit.count <= 0 ? t.wiz_fit_none : fit.count === 1 ? t.wiz_fit_one : fill(t.wiz_fit, fit.count)}
         </p>
       )}
-
-      <div className="section-title" style={{ marginTop: 16 }}>{t.tier_days_h}</div>
-      <div style={{ display: "grid", gap: 14, gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))" }}>
-        {TIERS.map(tier => (
-          <Field key={tier} label={f(t.tier_days_label, t[`tier_${tier}`])} htmlFor={`tier-days-${tier}`}>
-            <input id={`tier-days-${tier}`} className={`input${errors.days ? " invalid" : ""}`} inputMode="numeric"
-              data-testid={`tier-days-${tier}`} value={tiers.days[tier]} onChange={e => setDay(tier, e.target.value)} />
+      {custom && (
+        <div className="tier-card-grid view-enter">
+          <Field label={t.node_mem} tip={t.node_mem_hint} htmlFor="create-mem">
+            <input id="create-mem" className={`input mono${errors["hot.memory"] ? " invalid" : ""}`} value={hot.memory}
+              onChange={e => onHot({ memory: e.target.value })} />
           </Field>
-        ))}
-      </div>
-      {errors.days
-        ? <div className="hint" style={{ color: "var(--danger-text)" }}>{errors.days}</div>
-        : <p className="hint" data-testid="tier-days-total">{f(t.tier_days_total, tierDaysTotal(tiers))}</p>}
+          <Field label={t.disk} htmlFor="create-disk">
+            <input id="create-disk" className={`input mono${errors["hot.disk"] ? " invalid" : ""}`} value={hot.disk}
+              title={tiered ? fill(t.tier_disk_tip, r.max_ratio) : undefined} onChange={e => onHot({ disk: e.target.value })} />
+          </Field>
+          {tiered && (
+            <Field label="CPU" htmlFor="tier-hot-cpu">
+              <input id="tier-hot-cpu" className={`input mono${errors["hot.cpu"] ? " invalid" : ""}`} data-testid="tier-hot-cpu"
+                placeholder={derived} value={hot.cpu} onChange={e => onHot({ cpu: e.target.value })} />
+            </Field>
+          )}
+          <div className="fact">{t.jvm}: <b>{fmtQty(hot.heap, lang)}</b></div>
+          <div style={{ gridColumn: "1 / -1" }}>
+            <Field label={t.extra} hint={t.extra_hint} htmlFor="create-extra">
+              <textarea id="create-extra" className="textarea mono" value={hot.extra} onChange={e => onHot({ extra: e.target.value })}
+                placeholder={"indices.query.bool.max_clause_count: 2048"} />
+            </Field>
+          </div>
+        </div>
+      )}
+      <TotalLine tier="hot" row={hot} cpu={cpuShown} lang={lang} t={t} />
+      <Err errors={errors} keys={["hot.nodes", "hot.memory", "hot.disk", "hot.cpu"]} />
     </div>
   );
+}
+
+/** A warm or cold card: collapsed behind "+ Add capacity", or the tier's
+ *  size, nodes, total and days with "Remove". */
+export function TierCard({ tier, tiers, onChange, defaults, errors, lang }) {
+  const t = STR[lang];
+  const r = rule(defaults, tier);
+  const row = tiers[tier];
+  const head = (
+    <div className="tier-card-head">
+      <b>{t[`tier_${tier}`]}</b>
+      <span className="hint">{t[`tier_${tier}_desc`]}</span>
+      {row && (
+        <Btn variant="ghost" size="sm" data-testid={`tier-remove-${tier}`} style={{ marginLeft: "auto" }}
+          onClick={() => onChange(removeTier(tiers, tier))}>{t.tier_remove}</Btn>
+      )}
+    </div>
+  );
+  if (!row) {
+    return (
+      <div className="tier-card collapsed" data-testid={`tier-card-${tier}`}>
+        {head}
+        <button type="button" className="btn-link" data-testid={`tier-add-${tier}`}
+          onClick={() => onChange(addTier(tiers, tier, defaults))}>
+          <Icon name="plus" size={13} /> {t.tier_add}
+        </button>
+      </div>
+    );
+  }
+  const set = patch => onChange({ ...tiers, [tier]: { ...row, ...patch } });
+  const pick = size => size === CUSTOM
+    ? set({ size })
+    : set({ size, memory: size, disk: diskFor(size, r.default_ratio), cpu: "" });
+  const derived = derivedCpu(row.memory, r.gb_per_vcpu, defaults.min_cpu_millis);
+  const rung = gib => {
+    const mem = `${gib}Gi`;
+    return fill(t.tier_option, fmtQty(diskFor(mem, r.default_ratio), lang), fmtQty(mem, lang),
+      cpuLimit(derivedCpu(mem, r.gb_per_vcpu, defaults.min_cpu_millis)));
+  };
+  return (
+    <div className="tier-card" data-testid={`tier-card-${tier}`}>
+      {head}
+      <div className="tier-card-grid">
+        <Field label={t.tier_size} htmlFor={`tier-${tier}-size`}>
+          <select id={`tier-${tier}-size`} className="select" data-testid={`tier-${tier}-size`} value={row.size}
+            onChange={e => pick(e.target.value)}>
+            {LADDER_GIB.map(g => <option key={g} value={`${g}Gi`}>{rung(g)}</option>)}
+            <option value={CUSTOM}>{t.tier_custom}</option>
+          </select>
+        </Field>
+        <Field label={t.tier_nodes} htmlFor={`tier-${tier}-per-zone`}>
+          <input id={`tier-${tier}-per-zone`} className={`input mono${errors[`${tier}.nodes`] ? " invalid" : ""}`}
+            inputMode="numeric" data-testid={`tier-${tier}-per-zone`} value={row.nodes} onChange={e => set({ nodes: e.target.value })} />
+        </Field>
+        <DaysField tier={tier} tiers={tiers} onChange={onChange} errors={errors} t={t} />
+      </div>
+      {row.size === CUSTOM && (
+        <div className="tier-card-grid view-enter">
+          <Field label={t.node_mem} htmlFor={`tier-${tier}-memory`}>
+            <input id={`tier-${tier}-memory`} className={`input mono${errors[`${tier}.memory`] ? " invalid" : ""}`}
+              data-testid={`tier-${tier}-memory`} value={row.memory} onChange={e => set({ memory: e.target.value })} />
+          </Field>
+          <Field label={t.disk} htmlFor={`tier-${tier}-disk`}>
+            <input id={`tier-${tier}-disk`} className={`input mono${errors[`${tier}.disk`] ? " invalid" : ""}`}
+              data-testid={`tier-${tier}-disk`} title={fill(t.tier_disk_tip, r.max_ratio)} value={row.disk}
+              onChange={e => set({ disk: e.target.value })} />
+          </Field>
+          <Field label="CPU" htmlFor={`tier-${tier}-cpu`}>
+            <input id={`tier-${tier}-cpu`} className={`input mono${errors[`${tier}.cpu`] ? " invalid" : ""}`}
+              data-testid={`tier-${tier}-cpu`} placeholder={derived} value={row.cpu} onChange={e => set({ cpu: e.target.value })} />
+          </Field>
+        </div>
+      )}
+      <TotalLine tier={tier} row={row} cpu={cpuLimit(row.cpu.trim() || derived)} lang={lang} t={t} />
+      <Err errors={errors} keys={[`${tier}.nodes`, `${tier}.memory`, `${tier}.disk`, `${tier}.cpu`]} />
+    </div>
+  );
+}
+
+/** The dedicated masters, shown by themselves when the rule applies. */
+export function MastersLine({ defaults, lang }) {
+  const t = STR[lang];
+  const m = defaults.masters;
+  return (
+    <p className="hint tier-line" data-testid="tier-masters" title={fill(t.tier_masters, m.count, fmtQty(m.memory, lang), m.above)}>
+      {fill(t.tier_masters_line, m.count, fmtQty(m.memory, lang), fmtQty(m.disk, lang))}
+    </p>
+  );
+}
+
+/** "Lifecycle: hot 3d → warm 7d → deleted (10 days)", or the days error. */
+export function LifecycleLine({ tiers, errors, lang }) {
+  const t = STR[lang];
+  return errors.days
+    ? <div className="hint tier-line" style={{ color: "var(--danger-text)" }}>{errors.days}</div>
+    : <p className="hint mono tier-line" data-testid="tier-days-total">{fill(t.tier_lifecycle, lifecycleWalk(tiers.days), tierDaysTotal(tiers))}</p>;
 }

@@ -646,9 +646,6 @@ button.badge { cursor: pointer; }
 
 /* data table; collapses to cards on a phone */
 .dtable { width: 100%; border-collapse: collapse; }
-/* The wizard's data-tier rows (ADR-077 am. 1): inputs fill their cells. */
-.tier-table td { padding: 6px 8px; }
-.tier-table .input { width: 100%; min-width: 0; }
 .dtable th {
   text-align: left; font-weight: 500; font-size: 11.5px; letter-spacing: .04em; text-transform: uppercase;
   color: var(--text-3); padding: 10px 14px; border-bottom: 1px solid var(--border); white-space: nowrap;
@@ -796,6 +793,24 @@ button.badge { cursor: pointer; }
 }
 .purpose-grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .purpose-grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* The wizard's tier cards (ADR-077 am. 1): hot always, warm and cold added
+   on demand. A collapsed card is a dashed placeholder with its add link. */
+.tier-cards { display: grid; gap: 12px; margin-top: 8px; }
+.tier-card {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; min-width: 0;
+}
+.tier-card.collapsed { border-style: dashed; background: transparent; }
+.tier-card-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.tier-card-head b { font-size: 14.5px; color: var(--text); }
+.tier-card.collapsed .tier-card-head { margin-bottom: 6px; }
+/* The size select carries "disk · RAM · CPU", so it gets the wide column. */
+.tier-card-grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1fr); align-items: end; }
+@media (max-width: 760px) { .tier-card-grid { grid-template-columns: minmax(0, 1fr); } }
+.tier-card-grid + .tier-card-grid { margin-top: 10px; }
+.tier-card .select { width: 100%; min-width: 0; }
+.tier-total { margin: 8px 0 0; }
+.tier-line { margin: 12px 0 0; }
 .purpose {
   text-align: left;
   background: var(--surface-2);
