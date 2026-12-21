@@ -871,6 +871,12 @@ mod server {
         /// their own path (PR6), never through a save.
         #[serde(default)]
         pub tiers: Option<TiersReq>,
+        /// Availability zones chosen in the wizard (ADR-077 amendment 2): the
+        /// deployment is spread over at least this many servers. `None` = one
+        /// zone, as before. `create_cluster` only — the count is read back off
+        /// the CR's hot pool on every save, so a save cannot move it.
+        #[serde(default)]
+        pub zones: Option<u32>,
     }
 
     /// The wizard's data tiers: hot, the warm and/or cold it adds, and the
@@ -1304,12 +1310,38 @@ mod server {
         }
     }
 
+    /// The zone count a create may ask for (ADR-077 amendment 2). One zone is
+    /// what every deployment had before, so anyone may ask for it; more is an
+    /// administrator's call (it claims servers the whole installation shares),
+    /// capped at [`crate::topology::MAX_ZONES`], and needs as many servers that
+    /// can hold data — a hard spread over fewer servers never schedules.
+    pub fn zones_check(zones: Option<u32>, servers: u32, admin: bool) -> Result<u32, String> {
+        let max = crate::topology::MAX_ZONES;
+        match zones {
+            None | Some(1) => Ok(1),
+            Some(0) => Err("zones: at least 1".into()),
+            Some(_) if !admin => {
+                Err("spreading a deployment over zones is for an administrator".into())
+            }
+            Some(z) if z > max => Err(format!("zones: at most {max}")),
+            Some(z) if z > servers => Err(format!(
+                "{z} zones need at least {z} servers that can hold data; the cluster has \
+                 {servers} server{}",
+                if servers == 1 { "" } else { "s" }
+            )),
+            Some(z) => Ok(z),
+        }
+    }
+
     /// Check a tiered create against the tier rules (`tiers`), before
     /// anything is written (#52), and turn it into the topology's sizes. Every
-    /// message names the tier: the wizard shows it next to that row.
+    /// message names the tier: the wizard shows it next to that row. A tier's
+    /// `nodes` is per zone (ADR-077 amendment 2): the total is that times
+    /// `zones`, and the minimums are checked on the total.
     pub fn parse_tiers(
         purpose: &str,
         req: TiersReq,
+        zones: u32,
     ) -> Result<(crate::topology::TierSet, crate::tiers::Lifecycle), String> {
         use crate::tiers::Tier;
         if purpose == "search" {
@@ -1341,10 +1373,11 @@ mod server {
         let size = |t: Tier, r: TierReq| -> Result<crate::topology::TierSize, String> {
             let name = t.name();
             let min = crate::tiers::min_nodes(t);
-            if r.nodes < min {
+            let nodes = r.nodes.saturating_mul(zones);
+            if nodes < min {
                 return Err(format!(
-                    "{name} tier: at least {min} nodes, so every index keeps a replica \
-                     on a second node of the tier"
+                    "{name} tier: at least {min} nodes in all, so every index keeps a \
+                     replica on a second node of the tier"
                 ));
             }
             crate::k8s::memory_check(&r.memory).map_err(|e| format!("{name} tier: {e:#}"))?;
@@ -1357,7 +1390,7 @@ mod server {
                     .ok_or_else(|| format!("{name} tier: invalid memory '{}'", r.memory))?,
             };
             Ok(crate::topology::TierSize {
-                nodes: r.nodes,
+                nodes,
                 memory: r.memory,
                 disk: r.disk,
                 cpu: Some(cpu),
@@ -1977,11 +2010,23 @@ mod server {
         // The wizard's version choice (ADR-048 rev. 2). Only the create path
         // passes it on; `save_cluster` deliberately does not.
         ov.version = req.version.clone();
+        // ADR-077 amendment 2: zones, checked before anything exists. The
+        // servers are counted only when more than one zone is asked for: a
+        // plain create makes no extra cluster call.
+        let servers = match req.zones {
+            Some(z) if z > 1 => crate::capacity::cluster_servers()
+                .await
+                .map_err(ApiError::internal)?,
+            _ => 1,
+        };
+        let zones =
+            zones_check(req.zones, servers, scope.is_admin()).map_err(ApiError::bad_request)?;
+        ov.zones = zones;
         // ADR-077 amendment 1: data tiers, checked before anything exists. The
         // lifecycle's total is the retention, so a different retention in the
         // same request is a contradiction, not a choice.
         if let Some(t) = req.tiers {
-            let (sizes, days) = parse_tiers(&purpose, t).map_err(ApiError::bad_request)?;
+            let (sizes, days) = parse_tiers(&purpose, t, zones).map_err(ApiError::bad_request)?;
             if req.retention_days.is_some_and(|d| d != days.total()) {
                 return Err(ApiError::bad_request(
                     "the tiers set the retention: the sum of their days",
@@ -1990,6 +2035,14 @@ mod server {
             ov.retention = Some((days.total(), crate::retention::Source::Override));
             ov.tiers = Some((sizes, days));
         } else {
+            // Spread over zones, the count is per zone: no implicit default,
+            // since "3" would silently become 3 × zones.
+            if zones > 1 {
+                let per_zone = ov.replicas.ok_or_else(|| {
+                    ApiError::bad_request("nodes per zone is required with zones")
+                })?;
+                ov.replicas = Some(per_zone.saturating_mul(zones));
+            }
             hot_only_nodes_check(ov.replicas).map_err(ApiError::bad_request)?;
         }
         // ADR-062: every new non-search deployment carries its retention on
@@ -4062,6 +4115,7 @@ mod server {
             let (set, days) = parse_tiers(
                 "observability",
                 req(None, Some(tier_req(2, "2Gi", "1024Gi")), false, true),
+                1,
             )
             .unwrap();
             assert!(set.warm.is_none());
@@ -4071,17 +4125,55 @@ mod server {
         }
 
         #[test]
+        fn zones_are_bounded_by_the_servers_and_admin_only() {
+            assert_eq!(zones_check(None, 1, true), Ok(1));
+            assert_eq!(zones_check(Some(3), 3, true), Ok(3));
+            assert!(zones_check(Some(3), 2, true)
+                .unwrap_err()
+                .contains("2 servers"));
+            assert!(zones_check(Some(4), 5, true)
+                .unwrap_err()
+                .contains("at most 3"));
+            assert!(zones_check(Some(0), 3, true).is_err());
+            assert!(zones_check(Some(2), 3, false)
+                .unwrap_err()
+                .contains("administrator"));
+            assert_eq!(zones_check(Some(1), 3, false), Ok(1));
+        }
+
+        /// Tier nodes are per zone: the totals are what the minimums check.
+        #[test]
+        fn tier_nodes_are_per_zone() {
+            let one_per_zone = || TiersReq {
+                hot: tier_req(1, "2Gi", "32Gi"),
+                warm: None,
+                cold: Some(tier_req(1, "2Gi", "1024Gi")),
+                days: crate::tiers::Lifecycle {
+                    hot: 3,
+                    warm: None,
+                    cold: Some(14),
+                },
+            };
+            // hot 1 per zone × 3 = 3, cold 1 × 3 = 3
+            let (set, _) = parse_tiers("observability", one_per_zone(), 3).unwrap();
+            assert_eq!(set.hot.nodes, 3);
+            assert_eq!(set.cold.unwrap().nodes, 3);
+            // one zone: 1 hot < 3, 1 cold < 2
+            assert!(parse_tiers("observability", one_per_zone(), 1).is_err());
+        }
+
+        #[test]
         fn days_must_match_the_tiers_present() {
             let cold = || Some(tier_req(2, "2Gi", "1024Gi"));
             // warm days without a warm tier
-            let e = parse_tiers("observability", req(None, cold(), true, true)).unwrap_err();
+            let e = parse_tiers("observability", req(None, cold(), true, true), 1).unwrap_err();
             assert!(e.contains("warm"), "{e}");
             assert!(e.contains("not added"), "{e}");
             // a cold tier without cold days
-            let e = parse_tiers("observability", req(None, cold(), false, false)).unwrap_err();
+            let e = parse_tiers("observability", req(None, cold(), false, false), 1).unwrap_err();
             assert!(e.contains("cold tier: added without its days"), "{e}");
             // hot alone
-            let e = parse_tiers("observability", req(None, None, false, false)).unwrap_err();
+            let e = parse_tiers("observability", req(None, None, false, false), 1).unwrap_err();
             assert!(e.contains("warm or cold"), "{e}");
         }
 
@@ -4097,16 +4189,16 @@ mod server {
 
         #[test]
         fn tiers_are_refused_for_search() {
-            let e = parse_tiers("search", tiers_req()).unwrap_err();
+            let e = parse_tiers("search", tiers_req(), 1).unwrap_err();
             assert!(e.contains("search"), "{e}");
-            assert!(parse_tiers("security", tiers_req()).is_ok());
+            assert!(parse_tiers("security", tiers_req(), 1).is_ok());
         }
 
         #[test]
         fn a_tier_below_its_minimum_nodes_is_refused() {
             let mut r = tiers_req();
             r.warm.as_mut().unwrap().nodes = 1;
-            let e = parse_tiers("observability", r).unwrap_err();
+            let e = parse_tiers("observability", r, 1).unwrap_err();
             assert!(e.contains("warm") && e.contains('2'), "{e}");
         }
 
@@ -4114,7 +4206,7 @@ mod server {
         fn a_disk_beyond_the_ratio_is_refused() {
             let mut r = tiers_req();
             r.hot.disk = "65Gi".into();
-            let e = parse_tiers("observability", r).unwrap_err();
+            let e = parse_tiers("observability", r, 1).unwrap_err();
             assert!(e.contains("1:32"), "{e}");
         }
 
@@ -4122,7 +4214,7 @@ mod server {
         fn a_tier_memory_out_of_bounds_is_refused() {
             let mut r = tiers_req();
             r.cold.as_mut().unwrap().memory = "512Mi".into();
-            let e = parse_tiers("observability", r).unwrap_err();
+            let e = parse_tiers("observability", r, 1).unwrap_err();
             assert!(e.contains("cold"), "{e}");
         }
 
@@ -4130,23 +4222,23 @@ mod server {
         fn tier_days_out_of_range_are_refused() {
             let mut r = tiers_req();
             r.days.hot = 0;
-            assert!(parse_tiers("observability", r).is_err());
+            assert!(parse_tiers("observability", r, 1).is_err());
         }
 
         #[test]
         fn a_valid_tier_request_parses_with_derived_cpu() {
-            let (sizes, days) = parse_tiers("observability", tiers_req()).unwrap();
+            let (sizes, days) = parse_tiers("observability", tiers_req(), 1).unwrap();
             assert_eq!(days, crate::tiers::Lifecycle::DEFAULT);
             assert_eq!(sizes.hot.nodes, 3);
             assert_eq!(sizes.cold.as_ref().unwrap().disk, "1024Gi");
             assert_eq!(sizes.hot.cpu, Some(("500m".into(), "1".into())));
             let mut r = tiers_req();
             r.hot.cpu = Some("2".into());
-            let (sizes, _) = parse_tiers("observability", r).unwrap();
+            let (sizes, _) = parse_tiers("observability", r, 1).unwrap();
             assert_eq!(sizes.hot.cpu, Some(("2".into(), "4".into())));
             let mut r = tiers_req();
             r.hot.cpu = Some("1500m".into());
-            let (sizes, _) = parse_tiers("observability", r).unwrap();
+            let (sizes, _) = parse_tiers("observability", r, 1).unwrap();
             assert_eq!(sizes.hot.cpu, Some(("1500m".into(), "3".into())));
         }
 
@@ -4155,7 +4247,7 @@ mod server {
             for bad in ["100m", "abc", "0"] {
                 let mut r = tiers_req();
                 r.warm.as_mut().unwrap().cpu = Some(bad.into());
-                let e = parse_tiers("observability", r).unwrap_err();
+                let e = parse_tiers("observability", r, 1).unwrap_err();
                 assert!(e.contains("warm"), "{bad}: {e}");
             }
         }
