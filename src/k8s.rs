@@ -938,6 +938,33 @@ pub struct CreateOverrides {
     /// `api::parse_tiers`. Read only when the CR does not exist yet; a save
     /// carries `None` and the tiers stay exactly as the CR holds them.
     pub tiers: Option<(crate::topology::TierSet, crate::tiers::Lifecycle)>,
+    /// A NEW deployment's zones (servers its pools spread over, ADR-077
+    /// amendment 2), already checked by `api::zones_check`; 0 or 1 = none. A
+    /// save's value is ignored: the CR's own spread says how many it has.
+    pub zones: u32,
+}
+
+/// The zones an apply renders for: a new deployment's request, or what an
+/// existing CR already spreads over ([`crate::topology::zones_of`]) — a save
+/// neither adds nor drops zones.
+fn zones_for_apply(existing: Option<&serde_json::Value>, requested: u32) -> u32 {
+    existing.map_or(requested.max(1), crate::topology::zones_of)
+}
+
+/// `general.additionalConfig` for an apply: what the person typed, plus the
+/// shard-awareness setting on a zoned deployment. A save rebuilds this map
+/// from the Config tab's textarea, so a line the person deleted (or never
+/// saw) must not take the awareness away: without it, new replicas stop
+/// respecting servers while the pods still spread over them.
+fn zoned_additional_config(
+    mut ac: serde_json::Map<String, serde_json::Value>,
+    zones: u32,
+) -> serde_json::Map<String, serde_json::Value> {
+    if zones > 1 {
+        ac.entry(crate::topology::AWARENESS)
+            .or_insert_with(|| serde_json::json!("zone"));
+    }
+    ac
 }
 
 /// The versions to write for a deployment: whatever the CR already carries, or
@@ -1113,8 +1140,10 @@ pub async fn create_cluster(
         "httpPort": 9200,
         "setVMMaxMapCount": true,
     });
-    if !ov.additional_config.is_empty() {
-        general["additionalConfig"] = serde_json::Value::Object(ov.additional_config);
+    let zones = zones_for_apply(existing.as_ref().map(|o| &o.data), ov.zones);
+    let additional = zoned_additional_config(ov.additional_config, zones);
+    if !additional.is_empty() {
+        general["additionalConfig"] = serde_json::Value::Object(additional);
     }
 
     // #46 (ADR-063): a NEW deployment's Dashboards is held at zero replicas
@@ -1225,12 +1254,13 @@ pub async fn create_cluster(
             };
             t.with_hot(replicas, &disk, &mem, cpu)
         }
-        (None, Some((set, _))) => crate::topology::Topology::tiered(set),
+        (None, Some((set, _))) => crate::topology::Topology::tiered(set).with_zones(zones, name),
         // A hot-only create: the legacy pool up to 5 nodes, dedicated masters
         // above (ADR-077 decision 6). A save never gets here, so an existing
         // deployment never gains masters this way.
         (None, None) => {
             crate::topology::Topology::untiered(replicas, &disk, &mem, s.cpu_req, s.cpu_lim)
+                .with_zones(zones, name)
         }
     };
     let mut spec = cluster_spec(
@@ -11108,6 +11138,45 @@ mod tests {
         assert_eq!(a["veloxsearch.ai/tiers"], "hot=3d,warm=7d,cold=14d");
         assert_eq!(a["veloxsearch.ai/retention"], "24d");
         assert_eq!(a["veloxsearch.ai/retention-source"], "override");
+    }
+
+    fn zoned_cr(zones: u32) -> serde_json::Value {
+        let pools = crate::topology::Topology::untiered(3, "5Gi", "2Gi", "500m", "1")
+            .with_zones(zones, "logs")
+            .render(&serde_json::json!({}));
+        serde_json::json!({ "spec": { "nodePools": pools } })
+    }
+
+    #[test]
+    fn a_zoned_create_sets_awareness() {
+        let zones = zones_for_apply(None, 3);
+        assert_eq!(zones, 3);
+        let ac = zoned_additional_config(serde_json::Map::new(), zones);
+        assert_eq!(ac[crate::topology::AWARENESS], serde_json::json!("zone"));
+    }
+
+    #[test]
+    fn a_save_keeps_awareness_when_the_textarea_drops_it() {
+        // The CR says 3 zones; the request's zones (a save carries the
+        // default) does not move it.
+        let zones = zones_for_apply(Some(&zoned_cr(3)), 1);
+        assert_eq!(zones, 3);
+        let mut typed = serde_json::Map::new();
+        typed.insert("indices.query.bool.max_clause_count".into(), "2048".into());
+        let ac = zoned_additional_config(typed, zones);
+        assert_eq!(ac[crate::topology::AWARENESS], serde_json::json!("zone"));
+        assert_eq!(ac["indices.query.bool.max_clause_count"], "2048");
+    }
+
+    #[test]
+    fn an_unzoned_create_is_unchanged() {
+        assert_eq!(zones_for_apply(None, 1), 1);
+        assert_eq!(
+            zones_for_apply(Some(&zoned_cr(1)), 3),
+            1,
+            "a save never adds zones"
+        );
+        assert!(zoned_additional_config(serde_json::Map::new(), 1).is_empty());
     }
 
     #[test]

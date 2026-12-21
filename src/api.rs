@@ -1463,6 +1463,8 @@ mod server {
             retention: None,
             // Set by the create handler only (ADR-077 amendment 1).
             tiers: None,
+            // Set by the create handler only (ADR-077 amendment 2).
+            zones: 1,
         })
     }
 
