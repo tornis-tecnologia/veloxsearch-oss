@@ -618,6 +618,10 @@ pub struct NodeCapacity {
     pub mem: ResUse,
     pub host_disk: Option<ResUse>,
     pub storage: Option<ResUse>,
+    /// Not cordoned and no `NoSchedule`/`NoExecute` taint: a pod without a
+    /// matching toleration can land here (availability zones, ADR-077 am. 2).
+    #[serde(default)]
+    pub schedulable: bool,
 }
 
 /// Cluster-wide persistent storage pool (Longhorn), bytes.
@@ -648,6 +652,10 @@ pub struct ClusterCapacity {
     pub storage: Option<StoragePool>,
     pub fit: Vec<DeploymentFit>,
     pub metrics_available: bool,
+    /// The servers a deployment can spread its zones over
+    /// ([`crate::capacity::servers`]); the wizard offers zones only from 2.
+    #[serde(default)]
+    pub servers: u32,
 }
 
 /// Cluster conformity per ADR-014: which prerequisites are present/serving.
