@@ -196,14 +196,16 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const hot = {
     size: advanced ? CUSTOM : size, preset: size, nodes: hotNodes,
     memory: advanced ? customMem : sz.mem, disk: advanced ? customDisk : sz.disk,
-    cpu: hotCpu, extra, heap: customHeap || sz.heap,
+    // The CPU field lives in Custom only: a preset never carries one, so a
+    // value typed there and left behind can neither be sent nor block Next.
+    cpu: advanced ? hotCpu : "", extra, heap: customHeap || sz.heap,
   };
   const onHot = (patch) => {
     if ("size" in patch) {
       if (patch.size === CUSTOM) {
         if (!customMem) { setCustomMem(sz.mem); setCustomDisk(sz.disk); }
         setAdvanced(true);
-      } else { setSize(patch.size); setAdvanced(false); }
+      } else { setSize(patch.size); setAdvanced(false); setHotCpu(""); }
     }
     if ("nodes" in patch) setHotNodes(patch.nodes);
     if ("memory" in patch) setCustomMem(patch.memory);

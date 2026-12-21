@@ -25,6 +25,7 @@ password (a local test loop that must not handle the real one).
 """
 import json
 import os
+import re
 import sys
 
 from playwright.sync_api import sync_playwright
@@ -159,6 +160,38 @@ def warm_ladder(page):
     ok("warm_ladder")
 
 
+def stale_hot_cpu(page):
+    """A CPU typed in hot's Custom size must not ride along after a preset is
+    picked again (review finding)."""
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-add-warm").click()
+    tid(page, "tier-hot-size").select_option("custom")
+    tid(page, "tier-hot-cpu").fill("100m")
+    tid(page, "tier-hot-size").select_option("small")
+    if tid(page, "wizard-next").is_disabled():
+        return fail("stale_hot_cpu", "a hidden custom CPU still blocks Next")
+    body = submit(page)
+    hot = (body.get("tiers") or {}).get("hot") or {}
+    if hot.get("cpu") is not None:
+        return fail("stale_hot_cpu", f"hidden custom CPU sent: {hot.get('cpu')!r}")
+    ok("stale_hot_cpu")
+
+
+def tiered_preset_cpu_total(page):
+    """Tiered, the server derives hot's CPU from memory (3Gi -> 750m request,
+    1500m limit): the medium card must total 4.5 vCPU for 3 nodes, not the
+    untiered preset's 6 (review finding)."""
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-size").select_option("medium")
+    tid(page, "tier-add-cold").click()
+    text = tid(page, "tier-hot-total").inner_text()
+    if not re.search(r"4[.,]5 vCPU", text):
+        return fail("tiered_preset_cpu_total", f"hot total {text!r}")
+    ok("tiered_preset_cpu_total")
+
+
 with sync_playwright() as p:
     b = p.chromium.launch()
     ctx = b.new_context(ignore_https_errors=True)
@@ -195,6 +228,8 @@ with sync_playwright() as p:
         lambda: cold_without_warm(page),
         lambda: hot_only_masters(page),
         lambda: warm_ladder(page),
+        lambda: stale_hot_cpu(page),
+        lambda: tiered_preset_cpu_total(page),
     ):
         try:
             check()

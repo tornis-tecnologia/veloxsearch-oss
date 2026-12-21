@@ -233,7 +233,9 @@ function TotalLine({ tier, row, cpu, lang, t }) {
   const n = int(row.nodes) || 0;
   const gib = q => fmtQty(`${(qtyBytes(q) * n) / GiB}Gi`, lang);
   const millis = cpuMillis(cpu);
-  const cpuTotal = millis && !Number.isNaN(millis) ? cpuQty(millis * n) : "—";
+  // vCPU as a number in the person's language ("4,5"), not a quantity ("4500m").
+  const cpuTotal = millis && !Number.isNaN(millis)
+    ? new Intl.NumberFormat(lang, { maximumFractionDigits: 2 }).format((millis * n) / 1000) : "—";
   return (
     <p className="hint mono tier-total" data-testid={`tier-${tier}-total`}>
       {fill(t.tier_total, gib(row.disk), gib(row.memory), cpuTotal, n)}
@@ -262,10 +264,10 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, defa
   const preset = k => presets[k] || {};
   const option = k => fill(t.tier_option, fmtQty(preset(k).disk, lang), fmtQty(preset(k).mem, lang), PRESET_CPU[k] || "—");
   const derived = derivedCpu(hot.memory, r.gb_per_vcpu, defaults.min_cpu_millis);
-  // Untiered custom keeps the preset's CPU on the server; tiered derives it.
-  const cpuShown = !custom ? PRESET_CPU[hot.size] || ""
-    : tiered ? cpuLimit(hot.cpu.trim() || derived)
-    : PRESET_CPU[hot.preset] || "";
+  // Tiered, the server derives hot's CPU from memory unless one is typed
+  // (`api::parse_tiers`); untiered, it keeps the preset's (`k8s::sizing`).
+  const cpuShown = tiered ? cpuLimit((custom && hot.cpu.trim()) || derived)
+    : PRESET_CPU[custom ? hot.preset : hot.size] || "";
   return (
     <div className="tier-card" data-testid="tier-card-hot">
       <div className="tier-card-head">
