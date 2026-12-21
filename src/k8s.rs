@@ -11145,12 +11145,16 @@ mod tests {
     /// `OpenSearchCluster` a create of hot 1 + warm 1 per zone over 3 zones
     /// applies — the same pure pieces `create_cluster` uses, no cluster call.
     /// `VELOX_DUMP_NAMESPACE=… VELOX_DUMP_PASSWORD=… cargo test --lib -- \
-    /// --ignored --nocapture dump_zoned_cr`, then `kubectl apply -f` the JSON
+    /// --ignored --nocapture dump_manifests_zoned_cr`, then `kubectl apply -f` the JSON
     /// between the markers. The password comes from the environment so no
-    /// credential is compiled in; Dashboards is held at zero.
+    /// credential is compiled in; Dashboards is held at zero. Named
+    /// `dump_manifests_*` so CI's `--skip dump_manifests` passes it by (it is a
+    /// dev tool wearing `#[ignore]`, not a test). It assembles the CR from the
+    /// pieces rather than through `create_cluster`, so it is a verification
+    /// aid, not a source of truth.
     #[test]
     #[ignore]
-    fn dump_zoned_cr() {
+    fn dump_manifests_zoned_cr() {
         let ns = std::env::var("VELOX_DUMP_NAMESPACE").expect("set VELOX_DUMP_NAMESPACE");
         let pw = std::env::var("VELOX_DUMP_PASSWORD").expect("set VELOX_DUMP_PASSWORD");
         let name = "zones-probe";

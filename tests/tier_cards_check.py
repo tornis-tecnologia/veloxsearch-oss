@@ -236,6 +236,8 @@ def zones_tier_per_zone(page):
     servers["n"] = 3
     open_wizard(page)
     next_step(page)
+    # The capacity (and so the zones) arrives after the wizard renders.
+    tid(page, "zones-3").wait_for()
     tid(page, "tier-add-cold").click()
     if tid(page, "tier-cold-per-zone").input_value() != "1":
         return fail("zones_tier_per_zone", f"cold per zone {tid(page, 'tier-cold-per-zone').input_value()!r}")
@@ -250,6 +252,7 @@ def zones_back_to_one(page):
     servers["n"] = 3
     open_wizard(page)
     next_step(page)
+    tid(page, "zones-3").wait_for()
     tid(page, "tier-add-cold").click()
     tid(page, "zones-1").check()
     hot = tid(page, "tier-hot-per-zone").input_value()
@@ -274,6 +277,21 @@ def zones_two_servers(page):
     if not tid(page, "zones-quorum").is_visible():
         return fail("zones_two_servers", "no quorum warning at 2 zones on 2 servers")
     ok("zones_two_servers")
+
+
+def zones_error_per_zone(page):
+    """Over zones the node error names the per-zone count, not the total:
+    "at least 3" next to a "nodes per zone" field led to 3 per zone (review
+    finding)."""
+    servers["n"] = 2
+    open_wizard(page)
+    next_step(page)
+    tid(page, "zones-2").check()
+    tid(page, "tier-hot-per-zone").fill("1")
+    text = tid(page, "tier-card-hot").inner_text()
+    if not re.search(r"2 (por zona|per zone|por zona)", text):
+        return fail("zones_error_per_zone", f"hot card {text!r}")
+    ok("zones_error_per_zone")
 
 
 with sync_playwright() as p:
@@ -330,6 +348,7 @@ with sync_playwright() as p:
         lambda: zones_tier_per_zone(page),
         lambda: zones_back_to_one(page),
         lambda: zones_two_servers(page),
+        lambda: zones_error_per_zone(page),
     ):
         try:
             check()

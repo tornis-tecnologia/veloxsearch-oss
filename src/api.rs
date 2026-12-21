@@ -1316,20 +1316,33 @@ mod server {
     /// capped at [`crate::topology::MAX_ZONES`], and needs as many servers that
     /// can hold data — a hard spread over fewer servers never schedules.
     pub fn zones_check(zones: Option<u32>, servers: u32, admin: bool) -> Result<u32, String> {
-        let max = crate::topology::MAX_ZONES;
+        zones_need_servers(zones, admin)?;
         match zones {
             None | Some(1) => Ok(1),
-            Some(0) => Err("zones: at least 1".into()),
-            Some(_) if !admin => {
-                Err("spreading a deployment over zones is for an administrator".into())
-            }
-            Some(z) if z > max => Err(format!("zones: at most {max}")),
             Some(z) if z > servers => Err(format!(
                 "{z} zones need at least {z} servers that can hold data; the cluster has \
                  {servers} server{}",
                 if servers == 1 { "" } else { "s" }
             )),
             Some(z) => Ok(z),
+        }
+    }
+
+    /// The part of [`zones_check`] that needs no cluster call: `Ok(true)` =
+    /// an admin asks for 2 or 3 zones, so the servers must be counted. A
+    /// tenant is refused here, before the cluster-wide node listing — a
+    /// request it is not allowed to make must cost nothing, and a failing
+    /// listing must not turn its 400 into a 500.
+    pub fn zones_need_servers(zones: Option<u32>, admin: bool) -> Result<bool, String> {
+        let max = crate::topology::MAX_ZONES;
+        match zones {
+            None | Some(1) => Ok(false),
+            Some(0) => Err("zones: at least 1".into()),
+            Some(_) if !admin => {
+                Err("spreading a deployment over zones is for an administrator".into())
+            }
+            Some(z) if z > max => Err(format!("zones: at most {max}")),
+            Some(_) => Ok(true),
         }
     }
 
@@ -2011,14 +2024,16 @@ mod server {
         // passes it on; `save_cluster` deliberately does not.
         ov.version = req.version.clone();
         // ADR-077 amendment 2: zones, checked before anything exists. The
-        // servers are counted only when more than one zone is asked for: a
-        // plain create makes no extra cluster call.
-        let servers = match req.zones {
-            Some(z) if z > 1 => crate::capacity::cluster_servers()
-                .await
-                .map_err(ApiError::internal)?,
-            _ => 1,
-        };
+        // servers are counted only for an admin asking for more than one
+        // zone: a plain create, and a tenant's refusal, cost no cluster call.
+        let servers =
+            if zones_need_servers(req.zones, scope.is_admin()).map_err(ApiError::bad_request)? {
+                crate::capacity::cluster_servers()
+                    .await
+                    .map_err(ApiError::internal)?
+            } else {
+                1
+            };
         let zones =
             zones_check(req.zones, servers, scope.is_admin()).map_err(ApiError::bad_request)?;
         ov.zones = zones;
@@ -4139,6 +4154,22 @@ mod server {
                 .unwrap_err()
                 .contains("administrator"));
             assert_eq!(zones_check(Some(1), 3, false), Ok(1));
+        }
+
+        /// A tenant, a zero or more than 3 is refused before the servers are
+        /// counted: only an admin asking for 2 or 3 zones costs a cluster call.
+        #[test]
+        fn zones_are_refused_before_the_servers_are_counted() {
+            assert!(zones_need_servers(Some(2), false)
+                .unwrap_err()
+                .contains("administrator"));
+            assert!(zones_need_servers(Some(4), true)
+                .unwrap_err()
+                .contains("at most 3"));
+            assert!(zones_need_servers(Some(0), true).is_err());
+            assert_eq!(zones_need_servers(None, false), Ok(false));
+            assert_eq!(zones_need_servers(Some(1), false), Ok(false));
+            assert_eq!(zones_need_servers(Some(3), true), Ok(true));
         }
 
         /// Tier nodes are per zone: the totals are what the minimums check.

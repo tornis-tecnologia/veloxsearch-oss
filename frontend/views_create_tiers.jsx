@@ -207,7 +207,13 @@ export function tierErrors(tiers, hot, defaults, t, zones = 1) {
     const r = rule(defaults, tier);
     const label = t[`tier_${tier}`];
     const nodes = int(row.nodes);
-    if (Number.isNaN(nodes) || nodes < 1 || nodes * zones < r.min_nodes) err[`${tier}.nodes`] = fill(t.tier_err_nodes, label, r.min_nodes);
+    if (Number.isNaN(nodes) || nodes < 1 || nodes * zones < r.min_nodes) {
+      // Next to a "nodes per zone" field the minimum must say per zone too:
+      // "at least 3" there reads as 3 per zone.
+      err[`${tier}.nodes`] = zones > 1
+        ? fill(t.tier_err_nodes_zone, label, r.min_nodes, perZoneDefault(r.min_nodes, zones), zones)
+        : fill(t.tier_err_nodes, label, r.min_nodes);
+    }
     if (!sizeRules) return;
     const mem = qtyBytes(row.memory);
     if (!mem || mem < GiB || mem > 62 * GiB) err[`${tier}.memory`] = fill(t.tier_err_mem, label);
