@@ -933,11 +933,11 @@ pub struct CreateOverrides {
     /// keeps whatever the CR already carries, so an unrelated save never
     /// moves it.
     pub retention: Option<(u32, crate::retention::Source)>,
-    /// A NEW deployment's data tiers (ADR-077 amendment 1): the hot, warm and
-    /// cold sizes and the lifecycle, already checked by `api::parse_tiers`.
-    /// Read only when the CR does not exist yet; a save carries `None` and the
-    /// tiers stay exactly as the CR holds them.
-    pub tiers: Option<([crate::topology::TierSize; 3], crate::tiers::Lifecycle)>,
+    /// A NEW deployment's data tiers (ADR-077 amendment 1): hot plus the warm
+    /// and/or cold it adds, and the lifecycle, already checked by
+    /// `api::parse_tiers`. Read only when the CR does not exist yet; a save
+    /// carries `None` and the tiers stay exactly as the CR holds them.
+    pub tiers: Option<(crate::topology::TierSet, crate::tiers::Lifecycle)>,
 }
 
 /// The versions to write for a deployment: whatever the CR already carries, or
@@ -1225,9 +1225,12 @@ pub async fn create_cluster(
             };
             t.with_hot(replicas, &disk, &mem, cpu)
         }
-        (None, Some(([hot, warm, cold], _))) => crate::topology::Topology::tiered(hot, warm, cold),
+        (None, Some((set, _))) => crate::topology::Topology::tiered(set),
+        // A hot-only create: the legacy pool up to 5 nodes, dedicated masters
+        // above (ADR-077 decision 6). A save never gets here, so an existing
+        // deployment never gains masters this way.
         (None, None) => {
-            crate::topology::Topology::legacy(replicas, &disk, &mem, s.cpu_req, s.cpu_lim)
+            crate::topology::Topology::untiered(replicas, &disk, &mem, s.cpu_req, s.cpu_lim)
         }
     };
     let mut spec = cluster_spec(
@@ -11104,6 +11107,20 @@ mod tests {
                 .collect();
         assert_eq!(a["veloxsearch.ai/tiers"], "hot=3d,warm=7d,cold=14d");
         assert_eq!(a["veloxsearch.ai/retention"], "24d");
+        assert_eq!(a["veloxsearch.ai/retention-source"], "override");
+    }
+
+    #[test]
+    fn a_hot_and_cold_create_stamps_only_its_tiers() {
+        let a: std::collections::BTreeMap<_, _> = tier_annotations(&crate::tiers::Lifecycle {
+            hot: 3,
+            warm: None,
+            cold: Some(14),
+        })
+        .into_iter()
+        .collect();
+        assert_eq!(a["veloxsearch.ai/tiers"], "hot=3d,cold=14d");
+        assert_eq!(a["veloxsearch.ai/retention"], "17d");
         assert_eq!(a["veloxsearch.ai/retention-source"], "override");
     }
 

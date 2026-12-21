@@ -98,6 +98,27 @@ pub struct TierSize {
     pub cpu: Option<(String, String)>,
 }
 
+/// A new tiered deployment's tiers: hot always, warm and cold each optional
+/// (a tiered deployment has at least one of them — `api::parse_tiers` checks
+/// that before a set is built).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierSet {
+    pub hot: TierSize,
+    pub warm: Option<TierSize>,
+    pub cold: Option<TierSize>,
+}
+
+impl TierSet {
+    /// Every OpenSearch node of the set (the masters rule counts these).
+    pub fn nodes(&self) -> u32 {
+        [Some(&self.hot), self.warm.as_ref(), self.cold.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|t| t.nodes)
+            .sum()
+    }
+}
+
 /// The roles of the one pool every deployment before ADR-077 has, in the order
 /// it has always rendered them.
 pub const LEGACY_ROLES: [&str; 3] = ["cluster_manager", "data", "ingest"];
@@ -349,6 +370,22 @@ fn set(obj: &mut Map<String, Value>, path: &[&str], value: Value) {
     cur.insert(last.to_string(), value);
 }
 
+/// The 3 dedicated cluster managers of ADR-077 decision 6, fixed at create
+/// until PR4 makes them editable.
+fn masters_pool() -> Pool {
+    let (req, lim) = tiers::cpu_for(PoolKind::Masters, tiers::MASTER_MEMORY).unwrap_or_default();
+    Pool::new(
+        PoolKind::Masters,
+        tiers::DEDICATED_MASTERS,
+        tiers::MASTER_DISK,
+        tiers::MASTER_MEMORY,
+        &req,
+        &lim,
+        vec!["cluster_manager".to_string()],
+        None,
+    )
+}
+
 /// Every pool of one deployment. Invariant: exactly one [`PoolKind::Hot`],
 /// no component twice, kept in [`PoolKind::ALL`] order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -380,16 +417,47 @@ impl Topology {
         }
     }
 
+    /// A new hot-only deployment. Up to [`tiers::MASTERS_ABOVE`] nodes it is
+    /// exactly [`Topology::legacy`] — the pre-tier bytes. Above that, the
+    /// masters rule (ADR-077 decision 6) holds here too: the `nodes` pool
+    /// keeps `data` and `ingest`, 3 dedicated `masters` take the cluster
+    /// manager role, and no pool advertises a tier.
+    pub fn untiered(
+        replicas: u32,
+        disk: &str,
+        memory: &str,
+        cpu_request: &str,
+        cpu_limit: &str,
+    ) -> Topology {
+        if !tiers::needs_dedicated_masters(replicas) {
+            return Topology::legacy(replicas, disk, memory, cpu_request, cpu_limit);
+        }
+        Topology {
+            pools: vec![
+                Pool::new(
+                    PoolKind::Hot,
+                    replicas,
+                    disk,
+                    memory,
+                    cpu_request,
+                    cpu_limit,
+                    vec!["data".to_string(), "ingest".to_string()],
+                    None,
+                ),
+                masters_pool(),
+            ],
+        }
+    }
+
     /// A new tiered deployment (ADR-077 amendment 1): `nodes` is the hot tier,
-    /// `warm` and `cold` its colder pools, each advertising its tier as
+    /// `warm` and/or `cold` its colder pools, each advertising its tier as
     /// `node.attr.temp`. Above [`tiers::MASTERS_ABOVE`] OpenSearch nodes the
     /// cluster managers move to 3 dedicated `masters` (decision 6) and the
     /// data pools stop being master-eligible; at 5 or fewer they stay on
     /// `nodes`. A tier's CPU, when not given, follows its memory
     /// ([`tiers::cpu_for`]).
-    pub fn tiered(hot: &TierSize, warm: &TierSize, cold: &TierSize) -> Topology {
-        let total = hot.nodes + warm.nodes + cold.nodes;
-        let masters = tiers::needs_dedicated_masters(total);
+    pub fn tiered(set: &TierSet) -> Topology {
+        let masters = tiers::needs_dedicated_masters(set.nodes());
         let roles = |r: &[&str]| r.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let hot_roles = if masters {
             roles(&["data", "ingest"])
@@ -413,24 +481,15 @@ impl Topology {
                 Some(t.name()),
             )
         };
-        let mut pools = vec![
-            tier_pool(tiers::Tier::Hot, hot, hot_roles),
-            tier_pool(tiers::Tier::Warm, warm, roles(&["data"])),
-            tier_pool(tiers::Tier::Cold, cold, roles(&["data"])),
-        ];
+        let mut pools = vec![tier_pool(tiers::Tier::Hot, &set.hot, hot_roles)];
+        if let Some(warm) = &set.warm {
+            pools.push(tier_pool(tiers::Tier::Warm, warm, roles(&["data"])));
+        }
+        if let Some(cold) = &set.cold {
+            pools.push(tier_pool(tiers::Tier::Cold, cold, roles(&["data"])));
+        }
         if masters {
-            let (req, lim) =
-                tiers::cpu_for(PoolKind::Masters, tiers::MASTER_MEMORY).unwrap_or_default();
-            pools.push(Pool::new(
-                PoolKind::Masters,
-                tiers::DEDICATED_MASTERS,
-                tiers::MASTER_DISK,
-                tiers::MASTER_MEMORY,
-                &req,
-                &lim,
-                roles(&["cluster_manager"]),
-                None,
-            ));
+            pools.push(masters_pool());
         }
         Topology { pools }
     }
@@ -871,12 +930,64 @@ mod tests {
         }
     }
 
+    fn size(nodes: u32) -> TierSize {
+        tier(nodes, "2Gi", "32Gi")
+    }
+
     fn default_tiers() -> Topology {
-        Topology::tiered(
-            &tier(3, "2Gi", "32Gi"),
-            &tier(2, "2Gi", "256Gi"),
-            &tier(2, "2Gi", "1024Gi"),
-        )
+        Topology::tiered(&TierSet {
+            hot: tier(3, "2Gi", "32Gi"),
+            warm: Some(tier(2, "2Gi", "256Gi")),
+            cold: Some(tier(2, "2Gi", "1024Gi")),
+        })
+    }
+
+    #[test]
+    fn hot_and_cold_at_five_nodes_keep_cluster_manager_on_hot() {
+        let t = Topology::tiered(&TierSet {
+            hot: size(3),
+            warm: None,
+            cold: Some(size(2)),
+        });
+        let kinds: Vec<_> = t.pools().iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [PoolKind::Hot, PoolKind::Cold]);
+        assert!(t.hot().roles.contains(&"cluster_manager".to_string()));
+        assert_eq!(t.hot().temp.as_deref(), Some("hot"));
+        assert_eq!(t.pools()[1].temp.as_deref(), Some("cold"));
+    }
+
+    #[test]
+    fn hot_and_cold_above_five_get_masters() {
+        let t = Topology::tiered(&TierSet {
+            hot: size(4),
+            warm: None,
+            cold: Some(size(2)),
+        });
+        assert!(t.pools().iter().any(|p| p.kind == PoolKind::Masters));
+        assert!(!t.hot().roles.contains(&"cluster_manager".to_string()));
+    }
+
+    #[test]
+    fn a_small_hot_only_create_is_the_legacy_topology() {
+        for n in 3..=5 {
+            assert_eq!(
+                Topology::untiered(n, "5Gi", "2Gi", "500m", "1").render(&json!({})),
+                Topology::legacy(n, "5Gi", "2Gi", "500m", "1").render(&json!({}))
+            );
+        }
+    }
+
+    #[test]
+    fn a_hot_only_create_above_five_gets_masters_and_no_tier() {
+        let t = Topology::untiered(6, "5Gi", "2Gi", "500m", "1");
+        assert_eq!(t.pools().len(), 2);
+        assert_eq!(t.hot().roles, ["data", "ingest"]);
+        assert_eq!(t.hot().temp, None);
+        assert_eq!(t.hot().replicas, 6);
+        assert_eq!(t.pools()[1].kind, PoolKind::Masters);
+        let pools = t.render(&longhorn());
+        assert!(pools[0].get("additionalConfig").is_none());
+        assert_eq!(pools[1]["roles"], json!(["cluster_manager"]));
     }
 
     #[test]
@@ -913,8 +1024,12 @@ mod tests {
     fn a_tier_cpu_given_at_create_is_used_and_its_limit_doubled_by_the_caller() {
         let mut hot = tier(3, "8Gi", "128Gi");
         hot.cpu = Some(("3".into(), "6".into()));
-        let pools = Topology::tiered(&hot, &tier(2, "2Gi", "64Gi"), &tier(2, "2Gi", "64Gi"))
-            .render(&longhorn());
+        let pools = Topology::tiered(&TierSet {
+            hot,
+            warm: Some(tier(2, "2Gi", "64Gi")),
+            cold: Some(tier(2, "2Gi", "64Gi")),
+        })
+        .render(&longhorn());
         assert_eq!(pools[0]["resources"]["requests"]["cpu"], "3");
         assert_eq!(pools[0]["resources"]["limits"]["cpu"], "6");
         // Derived from memory when not given: warm 2Gi / 8 → floor 500m.
@@ -923,11 +1038,11 @@ mod tests {
 
     #[test]
     fn five_nodes_keep_cluster_manager_on_hot() {
-        let pools = Topology::tiered(
-            &tier(3, "2Gi", "32Gi"),
-            &tier(1, "2Gi", "64Gi"),
-            &tier(1, "2Gi", "64Gi"),
-        )
+        let pools = Topology::tiered(&TierSet {
+            hot: tier(3, "2Gi", "32Gi"),
+            warm: Some(tier(1, "2Gi", "64Gi")),
+            cold: Some(tier(1, "2Gi", "64Gi")),
+        })
         .render(&longhorn());
         let comps: Vec<&str> = pools
             .iter()

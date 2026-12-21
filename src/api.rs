@@ -1299,7 +1299,7 @@ mod server {
     pub fn parse_tiers(
         purpose: &str,
         req: TiersReq,
-    ) -> Result<([crate::topology::TierSize; 3], crate::tiers::Lifecycle), String> {
+    ) -> Result<(crate::topology::TierSet, crate::tiers::Lifecycle), String> {
         use crate::tiers::Tier;
         if purpose == "search" {
             return Err(
@@ -1335,11 +1335,11 @@ mod server {
             })
         };
         Ok((
-            [
-                size(Tier::Hot, req.hot)?,
-                size(Tier::Warm, req.warm)?,
-                size(Tier::Cold, req.cold)?,
-            ],
+            crate::topology::TierSet {
+                hot: size(Tier::Hot, req.hot)?,
+                warm: Some(size(Tier::Warm, req.warm)?),
+                cold: Some(size(Tier::Cold, req.cold)?),
+            },
             req.days,
         ))
     }
@@ -4034,17 +4034,17 @@ mod server {
         fn a_valid_tier_request_parses_with_derived_cpu() {
             let (sizes, days) = parse_tiers("observability", tiers_req()).unwrap();
             assert_eq!(days, crate::tiers::Lifecycle::DEFAULT);
-            assert_eq!(sizes[0].nodes, 3);
-            assert_eq!(sizes[2].disk, "1024Gi");
-            assert_eq!(sizes[0].cpu, Some(("500m".into(), "1".into())));
+            assert_eq!(sizes.hot.nodes, 3);
+            assert_eq!(sizes.cold.as_ref().unwrap().disk, "1024Gi");
+            assert_eq!(sizes.hot.cpu, Some(("500m".into(), "1".into())));
             let mut r = tiers_req();
             r.hot.cpu = Some("2".into());
             let (sizes, _) = parse_tiers("observability", r).unwrap();
-            assert_eq!(sizes[0].cpu, Some(("2".into(), "4".into())));
+            assert_eq!(sizes.hot.cpu, Some(("2".into(), "4".into())));
             let mut r = tiers_req();
             r.hot.cpu = Some("1500m".into());
             let (sizes, _) = parse_tiers("observability", r).unwrap();
-            assert_eq!(sizes[0].cpu, Some(("1500m".into(), "3".into())));
+            assert_eq!(sizes.hot.cpu, Some(("1500m".into(), "3".into())));
         }
 
         #[test]
