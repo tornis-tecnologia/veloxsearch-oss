@@ -865,12 +865,15 @@ mod server {
         pub tiers: Option<TiersReq>,
     }
 
-    /// The wizard's data tiers: each tier's size and the lifecycle days.
+    /// The wizard's data tiers: hot, the warm and/or cold it adds, and the
+    /// lifecycle days — a day count for exactly the tiers present.
     #[derive(Deserialize)]
     pub struct TiersReq {
         pub hot: TierReq,
-        pub warm: TierReq,
-        pub cold: TierReq,
+        #[serde(default)]
+        pub warm: Option<TierReq>,
+        #[serde(default)]
+        pub cold: Option<TierReq>,
         pub days: crate::tiers::Lifecycle,
     }
 
@@ -1308,6 +1311,24 @@ mod server {
                     .into(),
             );
         }
+        // Days for exactly the tiers added: a count for an absent tier (or a
+        // tier without one) is a form out of step with itself, not something
+        // to guess a lifecycle from.
+        for (t, added, days) in [
+            (Tier::Warm, req.warm.is_some(), req.days.warm),
+            (Tier::Cold, req.cold.is_some(), req.days.cold),
+        ] {
+            match (added, days.is_some()) {
+                (true, false) => return Err(format!("{} tier: added without its days", t.name())),
+                (false, true) => {
+                    return Err(format!(
+                        "{} tier: days given for a tier that is not added",
+                        t.name()
+                    ))
+                }
+                _ => {}
+            }
+        }
         req.days.validate()?;
         let size = |t: Tier, r: TierReq| -> Result<crate::topology::TierSize, String> {
             let name = t.name();
@@ -1337,11 +1358,24 @@ mod server {
         Ok((
             crate::topology::TierSet {
                 hot: size(Tier::Hot, req.hot)?,
-                warm: Some(size(Tier::Warm, req.warm)?),
-                cold: Some(size(Tier::Cold, req.cold)?),
+                warm: req.warm.map(|r| size(Tier::Warm, r)).transpose()?,
+                cold: req.cold.map(|r| size(Tier::Cold, r)).transpose()?,
             },
             req.days,
         ))
+    }
+
+    /// A hot-only create keeps ADR-016's floor: at least 3 nodes, so every
+    /// index keeps a replica on a second node. `None` is the wizard's "" — the
+    /// 3-node default. Create only: a save is `node_scale_check`'s.
+    pub fn hot_only_nodes_check(replicas: Option<u32>) -> Result<(), String> {
+        match replicas {
+            Some(n) if n < crate::tiers::min_nodes(crate::tiers::Tier::Hot) => Err(format!(
+                "{n} nodes: a deployment needs at least 3 nodes, so every index keeps a \
+                 replica on a second node"
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// What a save may do with a deployment's purpose and retention.
@@ -1940,11 +1974,13 @@ mod server {
             let (sizes, days) = parse_tiers(&purpose, t).map_err(ApiError::bad_request)?;
             if req.retention_days.is_some_and(|d| d != days.total()) {
                 return Err(ApiError::bad_request(
-                    "the tiers set the retention: hot + warm + cold days",
+                    "the tiers set the retention: the sum of their days",
                 ));
             }
             ov.retention = Some((days.total(), crate::retention::Source::Override));
             ov.tiers = Some((sizes, days));
+        } else {
+            hot_only_nodes_check(ov.replicas).map_err(ApiError::bad_request)?;
         }
         // ADR-062: every new non-search deployment carries its retention on
         // the CR — the wizard's choice, else the installation default — so the
@@ -3983,13 +4019,70 @@ mod server {
             }
         }
 
-        fn tiers_req() -> TiersReq {
+        /// Hot 3 × 2Gi/32Gi for 3 days, plus the tiers and days given.
+        fn req(
+            warm: Option<TierReq>,
+            cold: Option<TierReq>,
+            warm_days: bool,
+            cold_days: bool,
+        ) -> TiersReq {
             TiersReq {
                 hot: tier_req(3, "2Gi", "32Gi"),
-                warm: tier_req(2, "2Gi", "256Gi"),
-                cold: tier_req(2, "2Gi", "1024Gi"),
-                days: crate::tiers::Lifecycle::DEFAULT,
+                warm,
+                cold,
+                days: crate::tiers::Lifecycle {
+                    hot: 3,
+                    warm: warm_days.then_some(7),
+                    cold: cold_days.then_some(14),
+                },
             }
+        }
+
+        fn tiers_req() -> TiersReq {
+            req(
+                Some(tier_req(2, "2Gi", "256Gi")),
+                Some(tier_req(2, "2Gi", "1024Gi")),
+                true,
+                true,
+            )
+        }
+
+        #[test]
+        fn tiers_may_be_hot_and_cold() {
+            let (set, days) = parse_tiers(
+                "observability",
+                req(None, Some(tier_req(2, "2Gi", "1024Gi")), false, true),
+            )
+            .unwrap();
+            assert!(set.warm.is_none());
+            assert_eq!(set.cold.unwrap().nodes, 2);
+            assert_eq!(days.cold, Some(14));
+            assert_eq!(days.warm, None);
+        }
+
+        #[test]
+        fn days_must_match_the_tiers_present() {
+            let cold = || Some(tier_req(2, "2Gi", "1024Gi"));
+            // warm days without a warm tier
+            let e = parse_tiers("observability", req(None, cold(), true, true)).unwrap_err();
+            assert!(e.contains("warm"), "{e}");
+            assert!(e.contains("not added"), "{e}");
+            // a cold tier without cold days
+            let e = parse_tiers("observability", req(None, cold(), false, false)).unwrap_err();
+            assert!(e.contains("cold tier: added without its days"), "{e}");
+            // hot alone
+            let e = parse_tiers("observability", req(None, None, false, false)).unwrap_err();
+            assert!(e.contains("warm or cold"), "{e}");
+        }
+
+        #[test]
+        fn a_hot_only_create_needs_three_nodes() {
+            assert!(hot_only_nodes_check(Some(2))
+                .unwrap_err()
+                .contains("at least 3"));
+            assert!(hot_only_nodes_check(Some(3)).is_ok());
+            assert!(hot_only_nodes_check(Some(6)).is_ok());
+            assert!(hot_only_nodes_check(None).is_ok()); // "" = the 3-node default
         }
 
         #[test]
@@ -4002,7 +4095,7 @@ mod server {
         #[test]
         fn a_tier_below_its_minimum_nodes_is_refused() {
             let mut r = tiers_req();
-            r.warm.nodes = 1;
+            r.warm.as_mut().unwrap().nodes = 1;
             let e = parse_tiers("observability", r).unwrap_err();
             assert!(e.contains("warm") && e.contains('2'), "{e}");
         }
@@ -4018,7 +4111,7 @@ mod server {
         #[test]
         fn a_tier_memory_out_of_bounds_is_refused() {
             let mut r = tiers_req();
-            r.cold.memory = "512Mi".into();
+            r.cold.as_mut().unwrap().memory = "512Mi".into();
             let e = parse_tiers("observability", r).unwrap_err();
             assert!(e.contains("cold"), "{e}");
         }
@@ -4051,7 +4144,7 @@ mod server {
         fn a_tier_cpu_below_the_floor_or_malformed_is_refused() {
             for bad in ["100m", "abc", "0"] {
                 let mut r = tiers_req();
-                r.warm.cpu = Some(bad.into());
+                r.warm.as_mut().unwrap().cpu = Some(bad.into());
                 let e = parse_tiers("observability", r).unwrap_err();
                 assert!(e.contains("warm"), "{bad}: {e}");
             }
