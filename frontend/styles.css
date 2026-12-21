@@ -811,6 +811,11 @@ button.badge { cursor: pointer; }
 .tier-card .select { width: 100%; min-width: 0; }
 .tier-total { margin: 8px 0 0; }
 .tier-line { margin: 12px 0 0; }
+/* The zone choice (ADR-077 am. 2): radios in a row under the OpenSearch
+   title, the chosen count's meaning on the line below. */
+.zone-choice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin: 0 0 14px; }
+.zone-choice-label { font-size: 13px; color: var(--text-2); font-weight: 500; }
+.zone-choice-hint { flex-basis: 100%; margin: 0; }
 .purpose {
   text-align: left;
   background: var(--surface-2);
