@@ -4,7 +4,9 @@
 //!
 //! A tiered deployment keeps fresh indices on fast, memory-rich `nodes` (hot),
 //! moves them to `warm` once they stop taking writes, to `cold` once they are
-//! rarely read, and deletes them at the end of the cold phase. Everything that
+//! rarely read, and deletes them at the end of the last tier. Hot is always
+//! there; warm and cold are each optional, but a tiered deployment has at
+//! least one of them (hot alone is the untiered deployment). Everything that
 //! decides a number lives here, pure: the lifecycle days, how much disk a GB of
 //! RAM may carry per tier, the CPU a pool gets from its memory, and when a
 //! deployment gets dedicated masters. `topology` builds the pools from these
@@ -28,8 +30,10 @@
 //!    would leave every warm index yellow forever. Hot keeps the 3 of ADR-016.
 //!  * **Masters above 5 nodes** — the user's rule (ADR-077 decision 6): above
 //!    5 OpenSearch nodes, 3 dedicated cluster managers; never 2 (the operator's
-//!    restart guard lets the second drop quorum). With the tier minimums every
-//!    tiered deployment has at least 7 nodes, so it always gets them.
+//!    restart guard lets the second drop quorum). With the tier minimums a
+//!    hot + warm + cold deployment has at least 7 nodes, so it always gets
+//!    them; hot + one tier at the minimums is 5 and keeps `cluster_manager`
+//!    on hot, and a hot-only create above 5 nodes gets them too.
 
 use serde::Serialize;
 
@@ -236,30 +240,53 @@ pub fn hot_save_check(replicas: u32, memory: &str, disk: &str) -> Result<(), Str
 pub const ANNOTATION: &str = "veloxsearch.ai/tiers";
 
 /// How many days an index spends in each tier; it is deleted at the end of the
-/// cold phase, so the total is the deployment's retention.
+/// last tier present. Hot is always there; warm and cold are each optional,
+/// but at least one of them is — hot alone is an untiered deployment (flat
+/// ADR-062 retention), not a lifecycle. An absent tier is absent on the wire
+/// too, so `GET /api/tier_defaults` and a create name only the tiers they mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Lifecycle {
     pub hot: u32,
-    pub warm: u32,
-    pub cold: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold: Option<u32>,
 }
 
 impl Lifecycle {
     pub const DEFAULT: Lifecycle = Lifecycle {
         hot: 3,
-        warm: 7,
-        cold: 14,
+        warm: Some(7),
+        cold: Some(14),
     };
 
+    /// The tiers present, in the order an index walks them, with their days.
+    pub fn tiers(&self) -> Vec<(Tier, u32)> {
+        [
+            (Tier::Hot, Some(self.hot)),
+            (Tier::Warm, self.warm),
+            (Tier::Cold, self.cold),
+        ]
+        .into_iter()
+        .filter_map(|(t, d)| d.map(|d| (t, d)))
+        .collect()
+    }
+
     pub fn total(&self) -> u32 {
-        self.hot.saturating_add(self.warm).saturating_add(self.cold)
+        self.tiers()
+            .iter()
+            .fold(0u32, |acc, (_, d)| acc.saturating_add(*d))
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        for (t, d) in [("hot", self.hot), ("warm", self.warm), ("cold", self.cold)] {
+        if self.warm.is_none() && self.cold.is_none() {
+            return Err("add a warm or cold tier: hot alone is not tiered".to_string());
+        }
+        for (t, d) in self.tiers() {
             if d == 0 {
                 return Err(format!(
-                    "{t} tier: an index spends at least 1 day in each tier"
+                    "{} tier: an index spends at least 1 day in each tier",
+                    t.name()
                 ));
             }
         }
@@ -273,19 +300,20 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// `hot=3d,warm=7d,cold=14d` — the annotation value.
+    /// `hot=3d,warm=7d,cold=14d` (or only the tiers present) — the annotation
+    /// value.
     pub fn render(&self) -> String {
-        format!(
-            "hot={},warm={},cold={}",
-            retention::render_age(self.hot),
-            retention::render_age(self.warm),
-            retention::render_age(self.cold)
-        )
+        self.tiers()
+            .iter()
+            .map(|(t, d)| format!("{}={}", t.name(), retention::render_age(*d)))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
-    /// The annotation value back. Anything but the three keys velox writes,
-    /// each once, reads as "not tiered" — the caller then treats the
-    /// deployment as untiered rather than guessing a lifecycle.
+    /// The annotation value back. Anything but the keys velox writes, each
+    /// once, with hot and at least one of warm/cold, reads as "not tiered" —
+    /// the caller then treats the deployment as untiered rather than guessing
+    /// a lifecycle.
     pub fn parse(value: &str) -> Option<Lifecycle> {
         let (mut hot, mut warm, mut cold) = (None, None, None);
         for part in value.trim().split(',') {
@@ -303,8 +331,8 @@ impl Lifecycle {
         }
         let l = Lifecycle {
             hot: hot?,
-            warm: warm?,
-            cold: cold?,
+            warm,
+            cold,
         };
         l.validate().ok().map(|_| l)
     }
@@ -457,21 +485,74 @@ mod tests {
         assert_eq!(Lifecycle::DEFAULT.total(), 24);
         assert!(Lifecycle {
             hot: 0,
-            warm: 7,
-            cold: 14
+            warm: Some(7),
+            cold: Some(14)
         }
         .validate()
         .is_err());
         assert!(Lifecycle {
             hot: 3000,
-            warm: 600,
-            cold: 51
+            warm: Some(600),
+            cold: Some(51)
         }
         .validate()
         .is_err());
         assert!(Lifecycle::DEFAULT.validate().is_ok());
-        assert_eq!(Lifecycle::parse("hot=3d,warm=7d"), None);
+        assert_eq!(Lifecycle::parse("hot=3d"), None);
         assert_eq!(Lifecycle::parse("garbage"), None);
+    }
+
+    #[test]
+    fn a_lifecycle_may_skip_warm_or_cold() {
+        let hc = Lifecycle {
+            hot: 3,
+            warm: None,
+            cold: Some(14),
+        };
+        assert_eq!(hc.render(), "hot=3d,cold=14d");
+        assert_eq!(Lifecycle::parse("hot=3d,cold=14d"), Some(hc));
+        assert_eq!(hc.total(), 17);
+        let hw = Lifecycle {
+            hot: 3,
+            warm: Some(7),
+            cold: None,
+        };
+        assert_eq!(Lifecycle::parse("hot=3d,warm=7d"), Some(hw));
+        assert_eq!(hw.tiers(), vec![(Tier::Hot, 3), (Tier::Warm, 7)]);
+    }
+
+    #[test]
+    fn hot_alone_is_not_a_lifecycle() {
+        assert_eq!(Lifecycle::parse("hot=3d"), None);
+        let e = Lifecycle {
+            hot: 3,
+            warm: None,
+            cold: None,
+        }
+        .validate()
+        .unwrap_err();
+        assert!(e.contains("warm or cold"), "{e}");
+    }
+
+    #[test]
+    fn absent_tiers_are_absent_on_the_wire() {
+        let l: Lifecycle = serde_json::from_str(r#"{"hot":3,"cold":14}"#).unwrap();
+        assert_eq!(
+            l,
+            Lifecycle {
+                hot: 3,
+                warm: None,
+                cold: Some(14)
+            }
+        );
+        assert_eq!(serde_json::to_string(&l).unwrap(), r#"{"hot":3,"cold":14}"#);
+        assert!(Lifecycle {
+            hot: 3,
+            warm: Some(0),
+            cold: None
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
