@@ -88,6 +88,22 @@ impl PoolKind {
 /// attribute `temp` that allocation filters and ISM `allocation` match.
 pub const TEMP_ATTR: &str = "node.attr.temp";
 
+/// The node attribute a zoned deployment's nodes advertise: the name of the
+/// server (Kubernetes node) the pod runs on, from the downward API
+/// `spec.nodeName` (ADR-077 amendment 2). An env var, not
+/// `general.nodeAttributes`: the image's entrypoint turns a dotted env var
+/// into `-Enode.attr.zone=…`, so no pod needs to read Node objects (the
+/// operator's `nodeAttributes` needs a cluster-wide `get nodes` grant).
+pub const ZONE_ATTR: &str = "node.attr.zone";
+/// The cluster setting that makes OpenSearch place a shard's copies on
+/// different `zone` values: a primary and its replica never share a server.
+pub const AWARENESS: &str = "cluster.routing.allocation.awareness.attributes";
+/// The most zones a deployment spreads over: one replica needs two, three
+/// keeps a quorum of dedicated masters on three servers; more adds nothing
+/// the one-replica layout can use.
+pub const MAX_ZONES: u32 = 3;
+const HOSTNAME: &str = "kubernetes.io/hostname";
+
 /// One tier's size in a create: nodes, memory (request = limit), disk, and
 /// the CPU `(request, limit)` — `None` derives it from the memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +162,11 @@ pub struct Pool {
     /// request below the limit, `additionalConfig`, its own annotations and
     /// volume claim): the model only overwrites what was edited.
     read: Option<Box<(Map<String, Value>, Pool)>>,
+    /// Zones (> 1) and the deployment's name, for a pool this console is
+    /// creating: rendered as the zone env var and a hard spread over servers.
+    /// Not part of the model's equality, and never set on a pool read off a
+    /// CR — that one keeps its spread exactly as read.
+    zones: Option<(u32, String)>,
 }
 
 impl PartialEq for Pool {
@@ -198,6 +219,7 @@ impl Pool {
             roles,
             temp: temp.map(String::from),
             read: None,
+            zones: None,
         }
     }
 
@@ -248,9 +270,43 @@ impl Pool {
                     set(&mut out, &["resources", side, "cpu"], json!(cpu));
                 }
                 out.insert("persistence".into(), persistence.clone());
+                if let Some((zones, deployment)) =
+                    self.zones.as_ref().filter(|_| self.read.is_none())
+                {
+                    self.render_zones(&mut out, *zones, deployment);
+                }
                 Value::Object(out)
             }
         }
+    }
+
+    /// The zone env var (appended to any `env` the pool has, never twice) and
+    /// the spread: at most one pod of this pool more on one server than on
+    /// another (`maxSkew` 1), at least `zones` servers used (`minDomains`),
+    /// and a pod that cannot keep that stays Pending rather than doubling up
+    /// (`DoNotSchedule`). `nodeTaintsPolicy: Honor` leaves tainted servers out
+    /// of the count, as the server count does.
+    fn render_zones(&self, out: &mut Map<String, Value>, zones: u32, deployment: &str) {
+        let env = out.entry("env").or_insert_with(|| json!([]));
+        if let Value::Array(vars) = env {
+            if !vars.iter().any(|v| v["name"] == ZONE_ATTR) {
+                vars.push(json!({ "name": ZONE_ATTR, "valueFrom": { "fieldRef": { "fieldPath": "spec.nodeName" } } }));
+            }
+        }
+        out.insert(
+            "topologySpreadConstraints".into(),
+            json!([{
+                "maxSkew": 1,
+                "topologyKey": HOSTNAME,
+                "whenUnsatisfiable": "DoNotSchedule",
+                "minDomains": zones,
+                "nodeTaintsPolicy": "Honor",
+                "labelSelector": { "matchLabels": {
+                    "opensearch.org/opensearch-cluster": deployment,
+                    "opensearch.org/opensearch-nodepool": self.kind.component(),
+                } }
+            }]),
+        );
     }
 
     /// A pool read off the CR, put back with only what was edited changed.
@@ -339,6 +395,7 @@ impl Pool {
                 .and_then(Value::as_str)
                 .map(String::from),
             read: None,
+            zones: None,
         }
         .remembering(v)
     }
@@ -368,6 +425,25 @@ fn set(obj: &mut Map<String, Value>, path: &[&str], value: Value) {
         cur = slot.as_object_mut().expect("just made an object");
     }
     cur.insert(last.to_string(), value);
+}
+
+/// How many zones a deployment's CR spreads over: the `minDomains` of the hot
+/// pool's spread over servers, else 1. Read off the pods' own constraint
+/// rather than an annotation, so it cannot disagree with what is scheduled.
+pub fn zones_of(data: &Value) -> u32 {
+    data.pointer("/spec/nodePools")
+        .and_then(Value::as_array)
+        .and_then(|pools| {
+            pools
+                .iter()
+                .find(|p| p["component"] == PoolKind::Hot.component())
+        })
+        .and_then(|hot| hot["topologySpreadConstraints"].as_array())
+        .and_then(|cs| cs.iter().find(|c| c["topologyKey"] == HOSTNAME))
+        .and_then(|c| c["minDomains"].as_u64())
+        .and_then(|z| u32::try_from(z).ok())
+        .filter(|z| *z > 1)
+        .unwrap_or(1)
 }
 
 /// The 3 dedicated cluster managers of ADR-077 decision 6, fixed at create
@@ -552,6 +628,18 @@ impl Topology {
         if let Some((request, limit)) = cpu {
             hot.cpu_request = request.to_string();
             hot.cpu_limit = limit.to_string();
+        }
+        self
+    }
+
+    /// Spread a NEW deployment's pools over `zones` servers (ADR-077
+    /// amendment 2). One zone is today's manifest, untouched; a pool read off
+    /// a CR is not changed (a save restates its spread as read).
+    pub fn with_zones(mut self, zones: u32, deployment: &str) -> Topology {
+        if zones > 1 {
+            for p in self.pools.iter_mut().filter(|p| p.read.is_none()) {
+                p.zones = Some((zones, deployment.to_string()));
+            }
         }
         self
     }
@@ -946,6 +1034,72 @@ mod tests {
             warm: Some(tier(2, "2Gi", "256Gi")),
             cold: Some(tier(2, "2Gi", "1024Gi")),
         })
+    }
+
+    #[test]
+    fn zones_put_the_server_and_a_hard_spread_on_every_pool() {
+        let set = TierSet {
+            hot: size(3),
+            warm: Some(size(3)),
+            cold: None,
+        };
+        let pools = Topology::tiered(&set)
+            .with_zones(3, "logs")
+            .render(&json!({}));
+        assert_eq!(pools.len(), 3, "hot, warm and the masters (6 nodes)");
+        for p in &pools {
+            let c = p["component"].as_str().unwrap();
+            assert_eq!(
+                p["env"],
+                json!([{ "name": "node.attr.zone", "valueFrom": { "fieldRef": { "fieldPath": "spec.nodeName" } } }])
+            );
+            assert_eq!(
+                p["topologySpreadConstraints"],
+                json!([{
+                    "maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "DoNotSchedule",
+                    "minDomains": 3, "nodeTaintsPolicy": "Honor",
+                    "labelSelector": { "matchLabels": {
+                        "opensearch.org/opensearch-cluster": "logs", "opensearch.org/opensearch-nodepool": c
+                    } }
+                }])
+            );
+        }
+    }
+
+    #[test]
+    fn one_zone_renders_as_before() {
+        let t = Topology::untiered(3, "5Gi", "2Gi", "500m", "1");
+        assert_eq!(
+            t.clone().with_zones(1, "logs").render(&json!({})),
+            t.render(&json!({}))
+        );
+    }
+
+    #[test]
+    fn the_zone_count_reads_back_from_the_hot_pool() {
+        let pools = Topology::untiered(3, "5Gi", "2Gi", "500m", "1")
+            .with_zones(2, "logs")
+            .render(&json!({}));
+        assert_eq!(zones_of(&json!({ "spec": { "nodePools": pools } })), 2);
+        assert_eq!(zones_of(&json!({ "spec": { "nodePools": [] } })), 1);
+        let plain = Topology::untiered(3, "5Gi", "2Gi", "500m", "1").render(&json!({}));
+        assert_eq!(zones_of(&json!({ "spec": { "nodePools": plain } })), 1);
+    }
+
+    /// A save restates a zoned pool as read: env and spread survive, and a
+    /// zones call on a read topology adds nothing.
+    #[test]
+    fn a_save_keeps_a_zoned_pools_spread() {
+        let rendered = Topology::untiered(3, "5Gi", "2Gi", "500m", "1")
+            .with_zones(3, "logs")
+            .render(&longhorn());
+        let saved = Topology::from_cr(&cr(json!(rendered)))
+            .unwrap()
+            .unwrap()
+            .with_zones(3, "logs")
+            .with_hot(3, "5Gi", "2Gi", None)
+            .render(&longhorn());
+        assert_eq!(saved, rendered);
     }
 
     #[test]

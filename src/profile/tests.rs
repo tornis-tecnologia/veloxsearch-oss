@@ -64,6 +64,7 @@ fn host_node(name: &str) -> NodeCapacity {
         mem: res(16_654_532_608, 9_102_190_592, Some(11_811_160_064)),
         host_disk: Some(res(107_374_182_400, 38_654_705_664, None)),
         storage: Some(res(85_899_345_920, 32_212_254_720, None)),
+        schedulable: true,
     }
 }
 

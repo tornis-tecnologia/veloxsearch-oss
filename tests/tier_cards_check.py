@@ -18,6 +18,15 @@ asked for.
     nodes "6";
   - the warm size ladder's 8 GiB rung sends 8Gi memory and 1024Gi disk (1:128).
 
+Availability zones (ADR-077 amendment 2), with `cluster_capacity` answered
+with a server count of the check's choosing:
+
+  - 1 server: no zone choice, and no `zones` in the body;
+  - 3 servers: 3 zones by default, one hot node per zone (still 3 in all),
+    `zones` 3 and `nodes` "1"; an added cold sends 1 node per zone; back to
+    1 zone, the counts nobody typed become 3 hot and 2 cold again;
+  - 2 servers: no 3-zone choice, and 2 zones warn about the quorum.
+
 Usage: tier_cards_check.py <base_url> <user> <pw>
        VELOX_SESSION_COOKIE=<value> tier_cards_check.py <base_url>
 The second form reuses an existing console session instead of typing a
@@ -39,6 +48,9 @@ if not cookie and not (user and pw):
 
 bodies = []
 failures = []
+# The server count `cluster_capacity` answers with; every check sets its own
+# (the dev cluster has one server, so 1 keeps the tier checks on today's path).
+servers = {"n": 1}
 
 
 def fail(name, msg):
@@ -192,6 +204,96 @@ def tiered_preset_cpu_total(page):
     ok("tiered_preset_cpu_total")
 
 
+def zones_one_server(page):
+    servers["n"] = 1
+    open_wizard(page)
+    next_step(page)
+    if page.locator('[data-testid^="zones-"]').count():
+        return fail("zones_one_server", "a zone choice on a one-server cluster")
+    body = submit(page)
+    if body.get("zones") is not None or body.get("nodes") != "":
+        return fail("zones_one_server", f"zones={body.get('zones')!r} nodes={body.get('nodes')!r}")
+    ok("zones_one_server")
+
+
+def zones_three_servers(page):
+    servers["n"] = 3
+    open_wizard(page)
+    next_step(page)
+    if not tid(page, "zones-3").is_checked():
+        return fail("zones_three_servers", "3 zones is not the default")
+    if tid(page, "tier-hot-per-zone").input_value() != "1":
+        return fail("zones_three_servers", f"hot per zone {tid(page, 'tier-hot-per-zone').input_value()!r}")
+    if not re.search(r"\b3 n", tid(page, "tier-hot-total").inner_text()):
+        return fail("zones_three_servers", f"hot total {tid(page, 'tier-hot-total').inner_text()!r}")
+    body = submit(page)
+    if body.get("zones") != 3 or body.get("nodes") != "1":
+        return fail("zones_three_servers", f"zones={body.get('zones')!r} nodes={body.get('nodes')!r}")
+    ok("zones_three_servers")
+
+
+def zones_tier_per_zone(page):
+    servers["n"] = 3
+    open_wizard(page)
+    next_step(page)
+    # The capacity (and so the zones) arrives after the wizard renders.
+    tid(page, "zones-3").wait_for()
+    tid(page, "tier-add-cold").click()
+    if tid(page, "tier-cold-per-zone").input_value() != "1":
+        return fail("zones_tier_per_zone", f"cold per zone {tid(page, 'tier-cold-per-zone').input_value()!r}")
+    body = submit(page)
+    tiers = body.get("tiers") or {}
+    if body.get("zones") != 3 or (tiers.get("cold") or {}).get("nodes") != 1 or (tiers.get("hot") or {}).get("nodes") != 1:
+        return fail("zones_tier_per_zone", f"zones={body.get('zones')!r} tiers={tiers}")
+    ok("zones_tier_per_zone")
+
+
+def zones_back_to_one(page):
+    servers["n"] = 3
+    open_wizard(page)
+    next_step(page)
+    tid(page, "zones-3").wait_for()
+    tid(page, "tier-add-cold").click()
+    tid(page, "zones-1").check()
+    hot = tid(page, "tier-hot-per-zone").input_value()
+    cold = tid(page, "tier-cold-per-zone").input_value()
+    if (hot, cold) != ("3", "2"):
+        return fail("zones_back_to_one", f"hot {hot!r} cold {cold!r}")
+    body = submit(page)
+    if body.get("zones") != 1:
+        return fail("zones_back_to_one", f"zones={body.get('zones')!r}")
+    ok("zones_back_to_one")
+
+
+def zones_two_servers(page):
+    servers["n"] = 2
+    open_wizard(page)
+    next_step(page)
+    if tid(page, "zones-3").count():
+        return fail("zones_two_servers", "3 zones offered on 2 servers")
+    if not tid(page, "zones-1").is_checked() or tid(page, "zones-quorum").count():
+        return fail("zones_two_servers", "2 servers must default to 1 zone, without the warning")
+    tid(page, "zones-2").check()
+    if not tid(page, "zones-quorum").is_visible():
+        return fail("zones_two_servers", "no quorum warning at 2 zones on 2 servers")
+    ok("zones_two_servers")
+
+
+def zones_error_per_zone(page):
+    """Over zones the node error names the per-zone count, not the total:
+    "at least 3" next to a "nodes per zone" field led to 3 per zone (review
+    finding)."""
+    servers["n"] = 2
+    open_wizard(page)
+    next_step(page)
+    tid(page, "zones-2").check()
+    tid(page, "tier-hot-per-zone").fill("1")
+    text = tid(page, "tier-card-hot").inner_text()
+    if not re.search(r"2 (por zona|per zone|por zona)", text):
+        return fail("zones_error_per_zone", f"hot card {text!r}")
+    ok("zones_error_per_zone")
+
+
 with sync_playwright() as p:
     b = p.chromium.launch()
     ctx = b.new_context(ignore_https_errors=True)
@@ -208,6 +310,17 @@ with sync_playwright() as p:
         route.fulfill(status=200, content_type="application/json", body='"tcheck-fake"')
 
     page.route("**/api/create_cluster", intercept)
+
+    def capacity(route):
+        resp = route.fetch()
+        try:
+            data = resp.json()
+        except Exception:
+            data = {}
+        data["servers"] = servers["n"]
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+
+    page.route("**/api/cluster_capacity", capacity)
     # The fake deployment does not exist: keep the SPA on the wizard.
     page.route("**/deployments/tcheck-fake/**", lambda r: r.abort())
 
@@ -230,6 +343,12 @@ with sync_playwright() as p:
         lambda: warm_ladder(page),
         lambda: stale_hot_cpu(page),
         lambda: tiered_preset_cpu_total(page),
+        lambda: zones_one_server(page),
+        lambda: zones_three_servers(page),
+        lambda: zones_tier_per_zone(page),
+        lambda: zones_back_to_one(page),
+        lambda: zones_two_servers(page),
+        lambda: zones_error_per_zone(page),
     ):
         try:
             check()

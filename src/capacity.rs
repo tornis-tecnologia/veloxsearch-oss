@@ -35,6 +35,38 @@ const NODES_PER_DEPLOYMENT: u64 = 3;
 /// Assemble the whole panel payload. The five sources run sequentially but each
 /// is cheap (a couple of list calls + one tiny request per node); the dominant
 /// cost is the kubelet summary fan-out over ~3 nodes.
+/// Can a pod with no special toleration be scheduled on this node? Not
+/// cordoned, and no taint that keeps it out (`NoSchedule`, `NoExecute`;
+/// `PreferNoSchedule` only discourages). The opensearch pods carry no
+/// tolerations, so this is exactly where they may go.
+fn schedulable(node: &Node) -> bool {
+    let Some(spec) = node.spec.as_ref() else {
+        return true;
+    };
+    !spec.unschedulable.unwrap_or(false)
+        && !spec
+            .taints
+            .iter()
+            .flatten()
+            .any(|t| matches!(t.effect.as_str(), "NoSchedule" | "NoExecute"))
+}
+
+/// How many servers a deployment's zones may spread over (ADR-077 am. 2): a
+/// zone is one server, and a server counts when a pod can start there — Ready,
+/// schedulable — and, when Longhorn is the storage, has a Longhorn disk, since
+/// a pod scheduled where its volume cannot be placed never starts.
+pub fn servers(nodes: &[NodeCapacity], longhorn: bool) -> u32 {
+    nodes
+        .iter()
+        .filter(|n| n.ready && n.schedulable && (!longhorn || n.storage.is_some()))
+        .count() as u32
+}
+
+/// The server count alone, for the create handler's zones check.
+pub async fn cluster_servers() -> Result<u32> {
+    Ok(cluster_capacity().await?.servers)
+}
+
 pub async fn cluster_capacity() -> Result<ClusterCapacity> {
     let client = crate::k8s::client().await?;
 
@@ -132,6 +164,7 @@ pub async fn cluster_capacity() -> Result<ClusterCapacity> {
             },
             host_disk,
             storage,
+            schedulable: schedulable(node),
         });
     }
 
@@ -159,7 +192,9 @@ pub async fn cluster_capacity() -> Result<ClusterCapacity> {
         .map(|size| deployment_fit(size, cpu_headroom, mem_headroom, storage_free))
         .collect();
 
+    let servers = servers(&nodes, storage.is_some());
     Ok(ClusterCapacity {
+        servers,
         nodes,
         cpu: ResUse {
             total: cpu_total,
@@ -413,6 +448,45 @@ pub(crate) fn parse_qty_bytes(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servers_counts_ready_schedulable_storage_nodes() {
+        let n = |ready, schedulable, storage: bool| NodeCapacity {
+            ready,
+            schedulable,
+            storage: storage.then(ResUse::default),
+            ..Default::default()
+        };
+        let nodes = [
+            n(true, true, true),
+            n(true, true, true),
+            n(false, true, true),
+            n(true, false, true),
+            n(true, true, false),
+        ];
+        assert_eq!(servers(&nodes, true), 2);
+        assert_eq!(servers(&nodes, false), 3); // no Longhorn: storage is not a criterion
+    }
+
+    #[test]
+    fn a_cordoned_or_hard_tainted_node_is_not_schedulable() {
+        let node = |spec: serde_json::Value| -> Node {
+            serde_json::from_value(serde_json::json!({ "metadata": { "name": "n" }, "spec": spec }))
+                .unwrap()
+        };
+        assert!(schedulable(&node(serde_json::json!({}))));
+        assert!(!schedulable(&node(
+            serde_json::json!({ "unschedulable": true })
+        )));
+        for effect in ["NoSchedule", "NoExecute"] {
+            assert!(!schedulable(&node(
+                serde_json::json!({ "taints": [{ "key": "k", "effect": effect }] })
+            )));
+        }
+        assert!(schedulable(&node(
+            serde_json::json!({ "taints": [{ "key": "k", "effect": "PreferNoSchedule" }] })
+        )));
+    }
 
     #[test]
     fn cpu_millicores() {

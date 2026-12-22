@@ -156,3 +156,57 @@ What decision 5 and 6 became in code, and the rules the implementation had to ad
    index created by a path velox does not pin waits for the next one (a periodic
    sweep would close that); the tier days cannot be edited after create.
 
+
+## Amendment 2 — availability zones (issue to be opened with the PR)
+
+A deployment can spread over the cluster's servers, so losing one server loses
+no data and, from 3 servers, stops nothing.
+
+1. **A zone is a server**, a Kubernetes node that is Ready, not cordoned,
+   without a `NoSchedule`/`NoExecute` taint and — when Longhorn is the storage
+   — with a Longhorn node (`capacity::servers`, carried as
+   `ClusterCapacity.servers`). Zones offered: 1 … min(3, servers); below 2
+   servers there is no choice at all and the request is today's.
+2. **One choice per deployment, and it multiplies.** Every pool spreads over
+   the same zones — data tiers and the dedicated masters alike. A tier's node
+   count is per zone and its total is that times the zones; the minimums
+   (hot 3, warm 2, cold 2) and the masters rule (above 5 in all) hold on the
+   totals, and each tier keeps at least one node per zone. From 3 servers the
+   wizard starts at 3 zones, one hot node per zone (still 3 hot nodes).
+   "N zones" means at least N servers: the spread keeps pods apart, it does
+   not confine them to N servers.
+3. **How a node knows its server: the downward API.** Every pool of a zoned
+   deployment gets the env `node.attr.zone` from `spec.nodeName` (the
+   OpenSearch entrypoint turns dotted env vars into settings), a
+   `topologySpreadConstraints` entry on `kubernetes.io/hostname`
+   (`maxSkew 1`, `DoNotSchedule`, `minDomains` = zones, `nodeTaintsPolicy
+   Honor`, selecting the cluster and the pool), and the cluster gets
+   `cluster.routing.allocation.awareness.attributes: zone`, so a replica is
+   never on its primary's server. No new RBAC, works on operator 3.0.0 and
+   3.0.0-alpha. Rejected: the operator's `general.nodeAttributes` from a node
+   label (needs `get nodes` cluster-wide for every deployment's pods, 3.0.0
+   only); one pool per zone pinned by `nodeSelector` (pods cannot leave a dead
+   server, pools multiply, breaks this ADR's pool kinds). Cloud zones from
+   `topology.kubernetes.io/zone` are left for later.
+4. **The zone count lives on the CR**, read back from the hot pool's
+   `minDomains` — no annotation. A save restates every pool as read, env and
+   spread included, and re-inserts the awareness key when the CR is zoned:
+   the Config tab rebuilds `general.additionalConfig` from its textarea, and
+   losing the key would let new replicas share a server with their primary.
+   One zone renders exactly the manifest of amendment 1.
+5. **Admin only.** The server list behind the count (`GET
+   /api/cluster_capacity`) is `AdminOnly`, and showing a tenant the cluster's
+   shape would weaken ADR-044's isolation: a tenant scope asking for more
+   than one zone gets a 400, and its deployments are created on one zone, as
+   before. The create handler counts the servers at request time and refuses,
+   naming the count, more zones than there are servers (a server cordoned
+   since the wizard loaded).
+6. **Exactly 2 servers is a warning, not a block.** Two zones on two servers
+   keep a copy of every shard on each, but the server holding the majority of
+   the masters (2 of 3, on hot or dedicated) stops the deployment when it
+   goes; the size step says so and suggests 3.
+7. **Cost accepted:** with `minDomains`, a server that is down while the
+   deployment is created leaves its pods Pending until it returns. Changing
+   the zones of a live deployment is day-2 work (#293/#294); a later save that
+   changes the hot node count need not be a multiple of the zones — the spread
+   still holds.

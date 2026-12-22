@@ -7,8 +7,9 @@
      2 Tamanho   tier cards (ADR-077 amendment 1 — views_create_tiers.jsx):
                  hot always, with its size, node count and "N fit in your
                  cluster"; warm and cold added on demand for observability and
-                 security; the capacity after creating, and the risks of THIS
-                 choice
+                 security; on 2+ servers, how many servers it spreads over
+                 (ADR-077 amendment 2 — the counts become per zone); the
+                 capacity after creating, and the risks of THIS choice
      3 Backup    optional (ADR-049)
      4 Revisão   confirmation only — nothing new is decided here
 
@@ -24,9 +25,9 @@ import { Icon, Field, Btn, Copyable, Banner, Confirm, PageHeader, fmtQty, fmtInt
 import { SnapshotStep } from "./views_snapshot.jsx";
 import { API } from "./api.jsx";
 import {
-  HotCard, TierCard, MastersLine, LifecycleLine, TIER_DEFAULTS_FALLBACK, CUSTOM,
+  HotCard, TierCard, MastersLine, LifecycleLine, ZoneChoice, TIER_DEFAULTS_FALLBACK, CUSTOM,
   initialTiers, isTiered, hasMasters, tierErrors, tierNodes, tierTotals, tierDaysTotal,
-  tiersPayload, tierLines, lifecycleWalk,
+  tiersPayload, tierLines, lifecycleWalk, zonesOffered, defaultZones, perZoneDefault, resolveTiers,
 } from "./views_create_tiers.jsx";
 
 const PURPOSES = ["observability", "security", "search"];
@@ -102,7 +103,10 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const [retention, setRetention] = useState(BUILTIN_RETENTION);
   const [retOverride, setRetOverride] = useState("");
   const [cancelAsk, setCancelAsk] = useState(false);
-  const [hotNodes, setHotNodes] = useState("3");
+  // null = not typed: the count follows the zones (3 in all by default).
+  const [hotNodes, setHotNodes] = useState(null);
+  // null = the default for the servers counted (3 zones from 3 servers).
+  const [zoneChoice, setZoneChoice] = useState(null);
   const [hotCpu, setHotCpu] = useState("");
   const [tierDefaults, setTierDefaults] = useState(TIER_DEFAULTS_FALLBACK);
   const [tiers, setTiers] = useState(() => initialTiers(TIER_DEFAULTS_FALLBACK));
@@ -191,10 +195,16 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const effDefault = defaultDays(purpose, retention);
   const retTrim = retOverride.trim();
   const retErr = retTrim && !(/^\d+$/.test(retTrim) && +retTrim >= 1 && +retTrim <= 3650) ? t.ret_days_err : "";
+  // Zones (ADR-077 am. 2): offered from 2 servers, admin only (the capacity
+  // the count comes from is admin-only, so a tenant never sees the choice).
+  // Every node count below is per zone; the totals multiply.
+  const offered = zonesOffered(capacity);
+  const zones = offered ? Math.min(offered, zoneChoice ?? defaultZones(offered)) : 1;
+  const hotMin = (tierDefaults.tiers.find(r => r.tier === "hot") || {}).min_nodes || 3;
   // The hot card's state, as the tier helpers read it. `memory`/`disk` are
   // the custom fields as typed (the preset's when not custom).
   const hot = {
-    size: advanced ? CUSTOM : size, preset: size, nodes: hotNodes,
+    size: advanced ? CUSTOM : size, preset: size, nodes: hotNodes ?? perZoneDefault(hotMin, zones),
     memory: advanced ? customMem : sz.mem, disk: advanced ? customDisk : sz.disk,
     // The CPU field lives in Custom only: a preset never carries one, so a
     // value typed there and left behind can neither be sent nor block Next.
@@ -216,10 +226,11 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   // Data tiers (ADR-077 am. 1): hot alone is untiered; with warm or cold
   // added, their lifecycle IS the retention. Search never has tiers.
   const tiered = purpose !== "search" && isTiered(tiers);
-  const active = tiered ? tiers : { ...tiers, warm: null, cold: null };
-  const tierErr = tierErrors(active, hot, tierDefaults, t);
+  const resolved = resolveTiers(tiers, zones, tierDefaults);
+  const active = tiered ? resolved : { ...resolved, warm: null, cold: null };
+  const tierErr = tierErrors(active, hot, tierDefaults, t, zones);
   const tiersInvalid = Object.keys(tierErr).length > 0;
-  const masters = hasMasters(active, hot, tierDefaults);
+  const masters = hasMasters(active, hot, tierDefaults, zones);
   const retDays = purpose === "search" ? null
     : tiered ? tierDaysTotal(tiers)
     : (retTrim && !retErr ? +retTrim : effDefault);
@@ -234,8 +245,8 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const memNode = advanced ? customMem.trim() || sz.mem : sz.mem;
   const diskNode = advanced ? customDisk.trim() || sz.disk : sz.disk;
   const hotCalc = { ...hot, memory: memNode, disk: diskNode };
-  const nodes = tierNodes(active, hot);
-  const { mem: addMem, disk: addDisk } = tierTotals(active, hotCalc, tierDefaults);
+  const nodes = tierNodes(active, hot, zones);
+  const { mem: addMem, disk: addDisk } = tierTotals(active, hotCalc, tierDefaults, zones);
   const capRow = (res, add, total) => {
     if (!res || !total) return null;
     const used = res.used != null && capacity && capacity.metrics_available ? res.used : (res.requested ?? res.used ?? 0);
@@ -256,13 +267,17 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
       await onCreate({
         name: name.trim() || "logs", purpose, size, sources, version: chosenVersion,
         // "" = the 3-node default, so the default path sends what it always did.
-        nodes: tiered || hotNodes.trim() === "3" ? "" : hotNodes.trim(),
+        // Over zones the count is per zone and always sent (the server has
+        // no per-zone default).
+        nodes: tiered ? "" : zones > 1 ? hot.nodes.trim() : hot.nodes.trim() === "3" ? "" : hot.nodes.trim(),
         extra: advanced ? extra : "",
         memory: advanced ? customMem.trim() : "",
         disk: advanced ? customDisk.trim() : "",
         snapshot,
         retentionDays: !tiered && purpose !== "search" && retTrim && !retErr ? +retTrim : null,
-        tiers: tiered ? tiersPayload(tiers, hot) : null,
+        tiers: tiered ? tiersPayload(resolved, hot) : null,
+        // Only when the choice was offered: a one-server create sends today's body.
+        zones: offered ? zones : null,
       });
     } catch (e) {
       submitted.current = false;
@@ -274,7 +289,7 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const dirty = name.trim() || step > 0;
   const purposeLabel = STR[lang]["p_" + (purpose === "observability" ? "obs" : purpose === "security" ? "sec" : "search") + "_t"];
   const sizeLabel = tiered ? t.tiers_label : advanced ? t.size_custom : (t[`size_${size}`] || sz.label);
-  const poolLines = tierLines(active, hotCalc, tierDefaults, lang);
+  const poolLines = tierLines(active, hotCalc, tierDefaults, lang, zones);
   const tierPods = poolLines.reduce((n, l) => n + (parseInt(l.nodes, 10) || 0), 0);
   const sizeFacts = tiered || masters
     ? `${tierPods} ${t.nodes}`
@@ -289,6 +304,7 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
         <dt>{t.review_purpose}</dt><dd className="sans">{purposeLabel}</dd>
         <dt>{t.version_label}</dt><dd>{chosenVersion || "—"}</dd>
         {purpose !== "search" && <><dt>{t.ret_label}</dt><dd>{retDays ? fmt(t.ret_days_value, retDays) : "—"}</dd></>}
+        {offered > 0 && <><dt>{t.review_zones}</dt><dd>{zones}</dd></>}
         <dt>{t.review_size}</dt><dd className="sans">{sizeLabel} · <span className="mono">{sizeFacts}</span>{step !== 1 && <button type="button" className="edit" onClick={() => setStep(1)}>{t.wiz_edit}</button>}</dd>
         <dt>{t.review_backup}</dt><dd className="sans">{snapshot ? (snapshot.bucket || t.wiz_backup_on) : t.wiz_backup_off}{step !== 2 && <button type="button" className="edit" onClick={() => setStep(2)}>{t.wiz_edit}</button>}</dd>
       </dl>
@@ -385,11 +401,14 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
               <h2 className="sub-title">{t.wiz_size_q}</h2>
               <p className="hint" style={{ marginBottom: 16 }}>{t.wiz_size_p}</p>
               <div className="section-title">{t.tier_section}</div>
+              {offered > 0 && (
+                <ZoneChoice offered={offered} servers={capacity.servers} zones={zones} onZones={setZoneChoice} lang={lang} />
+              )}
               <div className="tier-cards">
                 <HotCard hot={hot} onHot={onHot} presets={sizes} fit={fitFor(size)} tiers={tiers} onTiers={setTiers}
-                  tiered={tiered} defaults={tierDefaults} errors={tierErr} lang={lang} />
+                  tiered={tiered} zones={zones} defaults={tierDefaults} errors={tierErr} lang={lang} />
                 {purpose !== "search" && ["warm", "cold"].map(tier => (
-                  <TierCard key={tier} tier={tier} tiers={tiers} onChange={setTiers} defaults={tierDefaults} errors={tierErr} lang={lang} />
+                  <TierCard key={tier} tier={tier} tiers={tiers} onChange={setTiers} zones={zones} defaults={tierDefaults} errors={tierErr} lang={lang} />
                 ))}
               </div>
               {masters && <MastersLine defaults={tierDefaults} lang={lang} />}
@@ -425,6 +444,11 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
                   <span className="v" data-testid="review-retention">{retDays ? fmt(t.ret_days_value, retDays) : t.ret_forever}</span>
                 </div>
                 <div className="kvrow"><span className="k">{t.version_label}</span><span className="v">{chosenVersion || "—"}</span></div>
+                {offered > 0 && (
+                  <div className="kvrow" data-testid="review-zones"><span className="k">{t.review_zones}</span>
+                    <span className="v sans">{zones > 1 ? fmt(t.zones_hint, zones) : t.zones_hint_one}</span>
+                  </div>
+                )}
                 {tiered || masters ? (
                   <>
                     <div className="kvrow"><span className="k">{t.review_size}</span><span className="v sans">{sizeLabel} · <span className="mono">{tierPods} {t.nodes}</span></span></div>

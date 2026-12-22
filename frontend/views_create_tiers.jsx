@@ -21,10 +21,18 @@
    memory ladder whose disk is memory × the tier's default ratio, or "Custom"
    (memory, disk up to the maximum ratio, CPU). CPU left empty is derived on
    the server from memory; the placeholder shows what it will be.
+
+   Availability zones (ADR-077 amendment 2): on a cluster with 2 or more
+   servers the admin picks how many servers the deployment spreads over (1 …
+   min(3, servers); 3 by default from 3 servers). A card's node count is then
+   PER ZONE and its total is that times the zones — the tier minimums hold on
+   the total. A count nobody typed is `null` here and follows the zones
+   (`ceil(min_nodes / zones)`), so switching zones keeps the default valid;
+   a count the person typed stays as typed.
    ============================================================ */
 import React from "react";
 import { STR } from "./i18n.jsx";
-import { Field, Btn, Icon, fmtQty } from "./ui.jsx";
+import { Field, Btn, Icon, Banner, fmtQty } from "./ui.jsx";
 
 const COLD_TIERS = ["warm", "cold"];
 const GiB = 1024 ** 3;
@@ -92,21 +100,48 @@ function diskFor(memory, ratio) {
   return gib ? `${Math.round(gib * ratio)}Gi` : "";
 }
 
+/** Zones the wizard offers: 0 = no choice (fewer than 2 servers, or the
+ *  capacity — admin-only — is unknown), else min(3, servers). */
+export function zonesOffered(capacity) {
+  const n = capacity && Number.isInteger(capacity.servers) ? capacity.servers : 0;
+  return n < 2 ? 0 : Math.min(3, n);
+}
+
+/** The zone count a wizard starts from: 3 when 3 can be offered, else 1. */
+export function defaultZones(offered) {
+  return offered >= 3 ? 3 : 1;
+}
+
+/** A per-zone count nobody typed: the tier minimum spread over the zones. */
+export function perZoneDefault(minNodes, zones) {
+  return String(Math.ceil(minNodes / Math.max(1, zones)));
+}
+
+/** The tiers with every untyped (`null`) node count filled for `zones`. */
+export function resolveTiers(tiers, zones, defaults) {
+  const out = { ...tiers };
+  COLD_TIERS.forEach(t => {
+    const row = tiers[t];
+    if (row && row.nodes == null) out[t] = { ...row, nodes: perZoneDefault(rule(defaults, t).min_nodes, zones) };
+  });
+  return out;
+}
+
 /** The size step's starting state: hot alone (warm and cold not added) and
  *  hot's days for when one is. */
 export function initialTiers(defaults) {
   return { warm: null, cold: null, days: { hot: String(defaults.lifecycle.hot ?? 3) } };
 }
 
-/** Add warm or cold at its minimum nodes, the ladder's first rung, and its
- *  default days. */
+/** Add warm or cold at its minimum nodes (`null`: the per-zone count follows
+ *  the zones until typed), the ladder's first rung, and its default days. */
 export function addTier(tiers, t, defaults) {
   const r = rule(defaults, t);
   const memory = `${LADDER_GIB[0]}Gi`;
   const days = defaults.lifecycle[t] ?? (t === "warm" ? 7 : 14);
   return {
     ...tiers,
-    [t]: { nodes: String(r.min_nodes), size: memory, memory, disk: diskFor(memory, r.default_ratio), cpu: "" },
+    [t]: { nodes: null, size: memory, memory, disk: diskFor(memory, r.default_ratio), cpu: "" },
     days: { ...tiers.days, [t]: String(days) },
   };
 }
@@ -122,13 +157,14 @@ export function isTiered(tiers) {
   return !!(tiers && (tiers.warm || tiers.cold));
 }
 
-/** Every OpenSearch node the cards add up to (the masters rule counts these). */
-export function tierNodes(tiers, hot) {
-  return COLD_TIERS.reduce((n, t) => n + (tiers[t] ? int(tiers[t].nodes) || 0 : 0), int(hot.nodes) || 0);
+/** Every OpenSearch node the cards add up to (the masters rule counts these):
+ *  the per-zone counts times the zones. */
+export function tierNodes(tiers, hot, zones = 1) {
+  return zones * COLD_TIERS.reduce((n, t) => n + (tiers[t] ? int(tiers[t].nodes) || 0 : 0), int(hot.nodes) || 0);
 }
 
-export function hasMasters(tiers, hot, defaults) {
-  return tierNodes(tiers, hot) > defaults.masters.above;
+export function hasMasters(tiers, hot, defaults, zones = 1) {
+  return tierNodes(tiers, hot, zones) > defaults.masters.above;
 }
 
 export function tierDaysTotal(tiers) {
@@ -142,17 +178,18 @@ export function lifecycleWalk(days) {
   return ["hot", ...COLD_TIERS].filter(t => days[t] != null && days[t] !== "").map(t => `${t} ${days[t]}d`).join(" → ");
 }
 
-/** What the cards reserve, for the capacity preview: every pool. */
-export function tierTotals(tiers, hot, defaults) {
+/** What the cards reserve, for the capacity preview: every pool, every zone
+ *  (the dedicated masters are 3 in all, whatever the zones). */
+export function tierTotals(tiers, hot, defaults, zones = 1) {
   let mem = 0, disk = 0;
   const add = (row) => {
-    const n = int(row.nodes) || 0;
+    const n = (int(row.nodes) || 0) * zones;
     mem += qtyBytes(row.memory) * n;
     disk += qtyBytes(row.disk) * n;
   };
   add(hot);
   COLD_TIERS.forEach(t => tiers[t] && add(tiers[t]));
-  if (hasMasters(tiers, hot, defaults)) {
+  if (hasMasters(tiers, hot, defaults, zones)) {
     mem += qtyBytes(defaults.masters.memory) * defaults.masters.count;
     disk += qtyBytes(defaults.masters.disk) * defaults.masters.count;
   }
@@ -161,15 +198,22 @@ export function tierTotals(tiers, hot, defaults) {
 
 /** Per-field errors, keyed `<tier>.<field>` and `days`; empty = valid. Hot's
  *  node floor always holds (ADR-016); its memory, RAM:disk and CPU rules only
- *  when a tier is added — an untiered create is sized as it always was. */
-export function tierErrors(tiers, hot, defaults, t) {
+ *  when a tier is added — an untiered create is sized as it always was. The
+ *  floors are on the total (per zone × zones), as `api::parse_tiers` checks. */
+export function tierErrors(tiers, hot, defaults, t, zones = 1) {
   const err = {};
   const tiered = isTiered(tiers);
   const check = (tier, row, sizeRules) => {
     const r = rule(defaults, tier);
     const label = t[`tier_${tier}`];
     const nodes = int(row.nodes);
-    if (Number.isNaN(nodes) || nodes < r.min_nodes) err[`${tier}.nodes`] = fill(t.tier_err_nodes, label, r.min_nodes);
+    if (Number.isNaN(nodes) || nodes < 1 || nodes * zones < r.min_nodes) {
+      // Next to a "nodes per zone" field the minimum must say per zone too:
+      // "at least 3" there reads as 3 per zone.
+      err[`${tier}.nodes`] = zones > 1
+        ? fill(t.tier_err_nodes_zone, label, r.min_nodes, perZoneDefault(r.min_nodes, zones), zones)
+        : fill(t.tier_err_nodes, label, r.min_nodes);
+    }
     if (!sizeRules) return;
     const mem = qtyBytes(row.memory);
     if (!mem || mem < GiB || mem > 62 * GiB) err[`${tier}.memory`] = fill(t.tier_err_mem, label);
@@ -211,13 +255,13 @@ export function tiersPayload(tiers, hot) {
   return out;
 }
 
-/** One line per pool, for the summary and the review. */
-export function tierLines(tiers, hot, defaults, lang) {
-  const line = (key, r) => ({ key, nodes: String(r.nodes), memory: fmtQty(r.memory, lang), disk: fmtQty(r.disk, lang) });
+/** One line per pool, for the summary and the review: total nodes. */
+export function tierLines(tiers, hot, defaults, lang, zones = 1) {
+  const line = (key, r, z = zones) => ({ key, nodes: String((int(r.nodes) || 0) * z), memory: fmtQty(r.memory, lang), disk: fmtQty(r.disk, lang) });
   const lines = [line("hot", hot)];
   COLD_TIERS.forEach(t => tiers[t] && lines.push(line(t, tiers[t])));
-  if (hasMasters(tiers, hot, defaults)) {
-    lines.push(line("masters", { nodes: defaults.masters.count, memory: defaults.masters.memory, disk: defaults.masters.disk }));
+  if (hasMasters(tiers, hot, defaults, zones)) {
+    lines.push(line("masters", { nodes: defaults.masters.count, memory: defaults.masters.memory, disk: defaults.masters.disk }, 1));
   }
   return lines;
 }
@@ -228,9 +272,9 @@ function Err({ errors, keys }) {
 }
 
 /** "Total: 15 GB disk · 6 GB RAM · up to 3 vCPU · 3 nodes". `cpu` is one
- *  node's CPU limit, "" when unknown. */
-function TotalLine({ tier, row, cpu, lang, t }) {
-  const n = int(row.nodes) || 0;
+ *  node's CPU limit, "" when unknown; `row.nodes` is per zone. */
+function TotalLine({ tier, row, cpu, zones, lang, t }) {
+  const n = (int(row.nodes) || 0) * zones;
   const gib = q => fmtQty(`${(qtyBytes(q) * n) / GiB}Gi`, lang);
   const millis = cpuMillis(cpu);
   // vCPU as a number in the person's language ("4,5"), not a quantity ("4500m").
@@ -257,7 +301,7 @@ function DaysField({ tier, tiers, onChange, errors, t }) {
  *  key or "custom"), `nodes`, and the custom `memory`/`disk`/`cpu`/`extra`
  *  with the resolved `heap` — owned by `CreateView` so an untiered create
  *  keeps sending today's fields. */
-export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, defaults, errors, lang }) {
+export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, zones = 1, defaults, errors, lang }) {
   const t = STR[lang];
   const custom = hot.size === CUSTOM;
   const r = rule(defaults, "hot");
@@ -284,13 +328,13 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, defa
             <option value={CUSTOM} data-testid="size-advanced">{t.tier_custom}</option>
           </select>
         </Field>
-        <Field label={t.tier_nodes} htmlFor="tier-hot-per-zone">
+        <Field label={zones > 1 ? t.tier_nodes_zone : t.tier_nodes} htmlFor="tier-hot-per-zone">
           <input id="tier-hot-per-zone" className={`input mono${errors["hot.nodes"] ? " invalid" : ""}`} inputMode="numeric"
             data-testid="tier-hot-per-zone" value={hot.nodes} onChange={e => onHot({ nodes: e.target.value })} />
         </Field>
         {tiered && <DaysField tier="hot" tiers={tiers} onChange={onTiers} errors={errors} t={t} />}
       </div>
-      {!custom && fit && int(hot.nodes) === 3 && (
+      {!custom && fit && int(hot.nodes) * zones === 3 && (
         <p className="hint" style={{ margin: "4px 0 0" }}>
           {fit.count <= 0 ? t.wiz_fit_none : fit.count === 1 ? t.wiz_fit_one : fill(t.wiz_fit, fit.count)}
         </p>
@@ -320,7 +364,7 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, defa
           </div>
         </div>
       )}
-      <TotalLine tier="hot" row={hot} cpu={cpuShown} lang={lang} t={t} />
+      <TotalLine tier="hot" row={hot} cpu={cpuShown} zones={zones} lang={lang} t={t} />
       <Err errors={errors} keys={["hot.nodes", "hot.memory", "hot.disk", "hot.cpu"]} />
     </div>
   );
@@ -328,9 +372,11 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, defa
 
 /** A warm or cold card: collapsed behind "+ Add capacity", or the tier's
  *  size, nodes, total and days with "Remove". */
-export function TierCard({ tier, tiers, onChange, defaults, errors, lang }) {
+export function TierCard({ tier, tiers, onChange, zones = 1, defaults, errors, lang }) {
   const t = STR[lang];
   const r = rule(defaults, tier);
+  // `tiers` is the form's own state (an untyped count is null); edits write
+  // back to it, so a size change never pins the count the zones chose.
   const row = tiers[tier];
   const head = (
     <div className="tier-card-head">
@@ -358,6 +404,7 @@ export function TierCard({ tier, tiers, onChange, defaults, errors, lang }) {
     ? set({ size })
     : set({ size, memory: size, disk: diskFor(size, r.default_ratio), cpu: "" });
   const derived = derivedCpu(row.memory, r.gb_per_vcpu, defaults.min_cpu_millis);
+  const nodes = row.nodes ?? perZoneDefault(r.min_nodes, zones);
   const rung = gib => {
     const mem = `${gib}Gi`;
     return fill(t.tier_option, fmtQty(diskFor(mem, r.default_ratio), lang), fmtQty(mem, lang),
@@ -374,9 +421,9 @@ export function TierCard({ tier, tiers, onChange, defaults, errors, lang }) {
             <option value={CUSTOM}>{t.tier_custom}</option>
           </select>
         </Field>
-        <Field label={t.tier_nodes} htmlFor={`tier-${tier}-per-zone`}>
+        <Field label={zones > 1 ? t.tier_nodes_zone : t.tier_nodes} htmlFor={`tier-${tier}-per-zone`}>
           <input id={`tier-${tier}-per-zone`} className={`input mono${errors[`${tier}.nodes`] ? " invalid" : ""}`}
-            inputMode="numeric" data-testid={`tier-${tier}-per-zone`} value={row.nodes} onChange={e => set({ nodes: e.target.value })} />
+            inputMode="numeric" data-testid={`tier-${tier}-per-zone`} value={nodes} onChange={e => set({ nodes: e.target.value })} />
         </Field>
         <DaysField tier={tier} tiers={tiers} onChange={onChange} errors={errors} t={t} />
       </div>
@@ -397,8 +444,30 @@ export function TierCard({ tier, tiers, onChange, defaults, errors, lang }) {
           </Field>
         </div>
       )}
-      <TotalLine tier={tier} row={row} cpu={cpuLimit(row.cpu.trim() || derived)} lang={lang} t={t} />
+      <TotalLine tier={tier} row={{ ...row, nodes }} cpu={cpuLimit(row.cpu.trim() || derived)} zones={zones} lang={lang} t={t} />
       <Err errors={errors} keys={[`${tier}.nodes`, `${tier}.memory`, `${tier}.disk`, `${tier}.cpu`]} />
+    </div>
+  );
+}
+
+/** How many servers the deployment spreads over: one radio per zone count
+ *  offered, the hint for the one chosen, and — on exactly 2 servers — the
+ *  quorum warning (a warning, never a block). */
+export function ZoneChoice({ offered, servers, zones, onZones, lang }) {
+  const t = STR[lang];
+  return (
+    <div className="zone-choice" role="radiogroup" aria-label={t.zones_label}>
+      <span className="zone-choice-label">{t.zones_label}</span>
+      {Array.from({ length: offered }, (_, i) => i + 1).map(n => (
+        <label key={n} className="check-row">
+          <input type="radio" name="zones" data-testid={`zones-${n}`} checked={zones === n} onChange={() => onZones(n)} />
+          {n === 1 ? t.zones_one : fill(t.zones_many, n)}
+        </label>
+      ))}
+      <p className="hint zone-choice-hint" data-testid="zones-hint">{zones > 1 ? fill(t.zones_hint, zones) : t.zones_hint_one}</p>
+      {servers === 2 && zones > 1 && (
+        <Banner tone="warn" testid="zones-quorum" title={t.zones_quorum_h} className="zone-choice-hint">{t.zones_quorum_p}</Banner>
+      )}
     </div>
   );
 }
