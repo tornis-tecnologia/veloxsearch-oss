@@ -374,7 +374,7 @@ function adaptDeployment(cs) {
     // ONE node pair for the whole SPA (ADR-050, issue #131). The server now
     // sends `nodes_ready`/`nodes_desired` already agreed with `activity` —
     // ready clamped, over the count the USER asked for
-    // (`spec.nodePools[0].replicas`). This used to be three derivations of two
+    // (the sum of `spec.nodePools[*].replicas`, ADR-077). This used to be three derivations of two
     // facts: the tile divided by `replicas`, the activity panel divided by the
     // StatefulSet's live pod count, and nothing clamped either — which is how
     // "3/3 all ready" and "0/3" and "6/3" ended up on one screen at one moment.
