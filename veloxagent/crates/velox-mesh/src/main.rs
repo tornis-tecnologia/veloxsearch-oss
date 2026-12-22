@@ -114,6 +114,82 @@ async fn enrol(State(st): App, Json(req): Json<EnrolReq>) -> ApiResult<Json<stor
         })
 }
 
+/// What the Mesh keeps about an agent's configuration: the revision and hash
+/// the agent confirmed `APPLIED`, plus the verdict of its last report
+/// (`config_status`, `config_error`) — four columns of `mesh_agents`, folded
+/// here so the rule that separates them is a test instead of a comment in the
+/// handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigFacts {
+    applied_revision: Option<u64>,
+    applied_hash: Option<String>,
+    status: ConfigStatus,
+    error: String,
+}
+
+impl ConfigFacts {
+    /// The row as it is stored, ready to fold the check-in into it.
+    fn from_row(a: &store::AgentRow) -> Self {
+        Self {
+            applied_revision: a.applied_revision,
+            applied_hash: a.applied_hash.clone(),
+            status: ConfigStatus::parse(&a.config_status),
+            error: a.config_error.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn unset() -> Self {
+        Self {
+            applied_revision: None,
+            applied_hash: None,
+            status: ConfigStatus::Unset,
+            error: String::new(),
+        }
+    }
+
+    /// Fold one check-in into the stored facts.
+    ///
+    /// **Only `APPLIED` speaks about what the agent runs.** In OpAMP
+    /// `last_remote_config_hash` identifies the last config *received*, and
+    /// the agent reports it with `FAILED` and `APPLYING` too. So those
+    /// verdicts keep the stored revision+hash: a host that refused rev 7 is
+    /// still running rev 6, and the fleet view must say exactly that instead
+    /// of crediting it with the config it refused (#208). The refusal is not
+    /// lost — it lands in [`Self::status`]/[`Self::error`], against the
+    /// revision the operator sees as current.
+    fn fold(
+        &self,
+        report: Option<&velox_opamp::RemoteConfigStatus>,
+        current: Option<(u64, &str)>,
+    ) -> Self {
+        let (status, error) = match report {
+            Some(r) => (ConfigStatus::from(r.status), r.error_message.clone()),
+            None => (ConfigStatus::Unset, String::new()),
+        };
+        // The echoed hash resolves to a revision only against the revision
+        // that compiled it — and only when the agent said it applied it.
+        let applied = match (status, report, current) {
+            (ConfigStatus::Applied, Some(r), Some((rev, compiled)))
+                if r.last_remote_config_hash == compiled =>
+            {
+                Some((rev, r.last_remote_config_hash.as_str()))
+            }
+            _ => None,
+        };
+        let (applied_revision, applied_hash) = match applied {
+            Some((rev, hash)) => (Some(rev), Some(hash.to_string())),
+            None => (self.applied_revision, self.applied_hash.clone()),
+        };
+        Self {
+            applied_revision,
+            applied_hash,
+            status,
+            error,
+        }
+    }
+}
+
 /// The check-in. The agent reports what it is running and how it is; the
 /// answer carries a new configuration **only when the hash differs**, so a
 /// steady fleet costs one small request per agent per poll and no bodies.
@@ -129,31 +205,26 @@ async fn opamp(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "credential required"))?;
 
-    // What the agent told us about the config it last applied.
-    let (status, error, applied_hash) = match &msg.remote_config_status {
-        Some(r) => (
-            match r.status {
-                velox_opamp::RemoteConfigStatuses::Applied => ConfigStatus::Applied,
-                velox_opamp::RemoteConfigStatuses::Applying => ConfigStatus::Applying,
-                velox_opamp::RemoteConfigStatuses::Failed => ConfigStatus::Failed,
-                velox_opamp::RemoteConfigStatuses::Unset => ConfigStatus::Unset,
-            },
-            r.error_message.clone(),
-            Some(r.last_remote_config_hash.clone()),
-        ),
-        None => (ConfigStatus::Unset, String::new(), None),
-    };
-
-    // Which revision that hash belongs to, so the rollout view is counted
-    // from the agent's own echo rather than from what we hoped it got.
+    // What the agent told us about the config it last received — and, when it
+    // said APPLIED, what it is running. `current` is the revision that hash
+    // can resolve against, so the rollout view is counted from the agent's
+    // own echo rather than from what we hoped it got.
     let current = match &agent.policy_id {
         Some(p) => store::current_config(&st.pg, p).await.ok(),
         None => None,
     };
-    let applied_revision = match (&applied_hash, &current) {
-        (Some(h), Some((rev, _, want))) if h == want => Some(*rev),
-        _ => None,
-    };
+    let facts = ConfigFacts::from_row(&agent).fold(
+        msg.remote_config_status.as_ref(),
+        current.as_ref().map(|(rev, _, hash)| (*rev, hash.as_str())),
+    );
+    // The echo decides whether to serve the config again. A refusal still
+    // means the agent HAS this body, so re-sending it every poll would be a
+    // hot loop that teaches nobody anything; `facts` is what we may call
+    // applied.
+    let reported_hash = msg
+        .remote_config_status
+        .as_ref()
+        .map(|r| r.last_remote_config_hash.as_str());
 
     let health = msg
         .health
@@ -178,10 +249,10 @@ async fn opamp(
         &st.pg,
         &agent.instance_uid,
         &store::Checkin {
-            applied_revision,
-            applied_hash: applied_hash.as_deref(),
-            config_status: status.as_str(),
-            config_error: &error,
+            applied_revision: facts.applied_revision,
+            applied_hash: facts.applied_hash.as_deref(),
+            config_status: facts.status.as_str(),
+            config_error: &facts.error,
             health: health.as_ref(),
             attributes: attributes.as_ref(),
         },
@@ -191,7 +262,7 @@ async fn opamp(
 
     // Hand back the configuration only when it is not what the agent has.
     let remote_config = match current {
-        Some((_, compiled, hash)) if applied_hash.as_deref() != Some(hash.as_str()) => {
+        Some((_, compiled, hash)) if reported_hash != Some(hash.as_str()) => {
             let map: std::collections::BTreeMap<String, String> =
                 serde_json::from_value(compiled).unwrap_or_default();
             Some(velox_opamp::AgentRemoteConfig {
@@ -733,5 +804,116 @@ async fn main() {
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("velox-mesh: server error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velox_opamp::RemoteConfigStatuses::{Applied, Applying, Failed};
+
+    fn report(
+        status: velox_opamp::RemoteConfigStatuses,
+        hash: &str,
+        error: &str,
+    ) -> velox_opamp::RemoteConfigStatus {
+        velox_opamp::RemoteConfigStatus {
+            last_remote_config_hash: hash.to_string(),
+            status,
+            error_message: error.to_string(),
+        }
+    }
+
+    /// The card's sequence, not one report: rev 6 is applied, then rev 7 is
+    /// handed over and refused. The fleet must read applied 6, current 7,
+    /// failed — a host is never credited with a config it refused.
+    #[test]
+    fn a_refused_revision_is_never_the_applied_revision() {
+        const NOW: u64 = 1_800_000_000;
+
+        // Check-in 1 — rev 6 is current and the agent confirmed it APPLIED.
+        let facts =
+            ConfigFacts::unset().fold(Some(&report(Applied, "hash-6", "")), Some((6, "hash-6")));
+        assert_eq!(facts.applied_revision, Some(6));
+        assert_eq!(facts.applied_hash.as_deref(), Some("hash-6"));
+        assert_eq!(facts.status, ConfigStatus::Applied);
+
+        // Check-in 2 — rev 7 is current; the agent's dry-run refused it and it
+        // kept running 6. The echo names 7 because that is the body the Mesh
+        // HANDED it, which is exactly the trap: the hash is "received", not
+        // "running".
+        let facts = facts.fold(
+            Some(&report(
+                Failed,
+                "hash-7",
+                "fluent-bit: parser xyz not found",
+            )),
+            Some((7, "hash-7")),
+        );
+        assert_eq!(
+            facts.applied_revision,
+            Some(6),
+            "the refused revision must not become the applied one"
+        );
+        assert_ne!(facts.applied_revision, Some(7));
+        assert_eq!(
+            facts.applied_hash.as_deref(),
+            Some("hash-6"),
+            "the stored hash is still the one the host runs"
+        );
+        assert_eq!(facts.status, ConfigStatus::Failed);
+        assert_eq!(facts.error, "fluent-bit: parser xyz not found");
+
+        // The derived fleet row: applied 6, current 7, refused.
+        let s = fleet::status(
+            &fleet::AgentFacts {
+                unenrolled: false,
+                last_seen: NOW,
+                applied_revision: facts.applied_revision,
+                current_revision: Some(7),
+                config_status: facts.status,
+                engines_healthy: true,
+            },
+            NOW,
+        );
+        assert_eq!(s, fleet::Status::Failed);
+
+        // Check-in 3 — rev 8 arrives and is mid-apply. Still not a claim of
+        // running it; the last good pair survives, the refusal clears.
+        let facts = facts.fold(Some(&report(Applying, "hash-8", "")), Some((8, "hash-8")));
+        assert_eq!(facts.applied_revision, Some(6));
+        assert_eq!(facts.applied_hash.as_deref(), Some("hash-6"));
+        assert_eq!(facts.status, ConfigStatus::Applying);
+        assert_eq!(
+            facts.error, "",
+            "a refusal is the last report's, and a new report replaces it"
+        );
+    }
+
+    /// An APPLIED echo naming an older revision is honest, not a rewind: the
+    /// host says it still runs 6 while the policy is on 7, so it stays 6 and
+    /// reads as behind rather than being bumped forward on a hash we cannot
+    /// resolve.
+    #[test]
+    fn an_applied_echo_of_an_older_revision_keeps_the_older_one() {
+        let facts =
+            ConfigFacts::unset().fold(Some(&report(Applied, "hash-6", "")), Some((6, "hash-6")));
+        let facts = facts.fold(Some(&report(Applied, "hash-6", "")), Some((7, "hash-7")));
+        assert_eq!(facts.applied_revision, Some(6));
+        assert_eq!(facts.applied_hash.as_deref(), Some("hash-6"));
+        assert_eq!(facts.status, ConfigStatus::Applied);
+    }
+
+    /// A first-ever report that fails leaves nothing applied — no invented
+    /// revision — and the failure is still visible.
+    #[test]
+    fn a_failure_before_anything_applied_invents_no_revision() {
+        let facts = ConfigFacts::unset().fold(
+            Some(&report(Failed, "hash-1", "refused")),
+            Some((1, "hash-1")),
+        );
+        assert_eq!(facts.applied_revision, None);
+        assert_eq!(facts.applied_hash, None);
+        assert_eq!(facts.status, ConfigStatus::Failed);
     }
 }

@@ -48,6 +48,19 @@ pub enum ConfigStatus {
     Failed,
 }
 
+/// The wire enum and the stored word are one decision, translated once here
+/// rather than re-matched in every handler.
+impl From<velox_opamp::RemoteConfigStatuses> for ConfigStatus {
+    fn from(s: velox_opamp::RemoteConfigStatuses) -> Self {
+        match s {
+            velox_opamp::RemoteConfigStatuses::Applied => ConfigStatus::Applied,
+            velox_opamp::RemoteConfigStatuses::Applying => ConfigStatus::Applying,
+            velox_opamp::RemoteConfigStatuses::Failed => ConfigStatus::Failed,
+            velox_opamp::RemoteConfigStatuses::Unset => ConfigStatus::Unset,
+        }
+    }
+}
+
 impl ConfigStatus {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -74,7 +87,9 @@ pub struct AgentFacts {
     pub unenrolled: bool,
     /// Unix seconds of the last check-in.
     pub last_seen: u64,
-    /// The revision the agent reported applying, if any.
+    /// The revision the agent reported `APPLIED`, if any. Never a revision it
+    /// reported `FAILED` or is still `APPLYING`: the OpAMP echo names the
+    /// config *received*, not the one running (`ConfigFacts` in `main.rs`).
     pub applied_revision: Option<u64>,
     /// The revision its policy is on now. `None` = no policy assigned.
     pub current_revision: Option<u64>,
