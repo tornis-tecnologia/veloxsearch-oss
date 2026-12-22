@@ -817,10 +817,16 @@ mod tests {
     /// KUBECONFIG=~/.kube/k3s.yaml kubectl get opensearchclusters -A -o json > crs.json
     /// VELOX_TOPOLOGY_CRS=crs.json cargo test live_crs_render_back_identically -- --ignored
     /// ```
+    ///
+    /// Unset, it skips with a banner instead of failing: CI's `--ignored`
+    /// lane runs it (for the Postgres tests) and has no cluster to dump.
     #[test]
     #[ignore = "needs VELOX_TOPOLOGY_CRS, a `kubectl get opensearchclusters -A -o json` dump"]
     fn live_crs_render_back_identically() {
-        let path = std::env::var("VELOX_TOPOLOGY_CRS").expect("set VELOX_TOPOLOGY_CRS");
+        let Ok(path) = std::env::var("VELOX_TOPOLOGY_CRS") else {
+            eprintln!("SKIP live_crs_render_back_identically: VELOX_TOPOLOGY_CRS is unset");
+            return;
+        };
         let list: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let items = list["items"].as_array().expect("a List");
         assert!(!items.is_empty(), "the dump holds no OpenSearchCluster");
