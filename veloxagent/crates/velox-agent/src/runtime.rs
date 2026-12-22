@@ -40,13 +40,40 @@
 
 use crate::preflight;
 use crate::supervisor::EngineFiles;
-use std::io::Write as _;
+use std::collections::VecDeque;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// How often an idle agent checks in. The spec's default, and the number the
 /// offline threshold on the server (5 min) is sized against.
 const POLL_SECONDS: u64 = velox_opamp::DEFAULT_POLL_SECONDS;
+
+/// How long an engine must stay up after a start before that start is
+/// believed. A start followed by an exit inside this window is not a healthy
+/// run: right after an apply it is the revision failing, anywhere else it is
+/// a crash. It exists because "it came up" and "it works" are different
+/// facts — Fluent Bit's inotify backend opens its watches as the `tail`
+/// inputs come up, so a configuration that exhausts
+/// `fs.inotify.max_user_instances` looks fine at the spawn and dies about
+/// 30 s later, the crash loop in #206. 60 s is twice that observed cycle and
+/// two default polls (30 s), so the loop always observes at least one round
+/// inside the window and a test does not have to sleep for minutes.
+const STABLE_WINDOW: Duration = Duration::from_secs(60);
+
+/// The window restarts are counted over — the Mesh's "restarting (n in
+/// 5 min)" — and the uninterrupted uptime that retires a failure from the
+/// health report. The cause line stays visible for exactly as long as the
+/// count does, so health is never green while the engine is still recovering,
+/// and a single crash that does not repeat clears after five quiet minutes.
+const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// How much of the engine log is read to explain a crash. The last errors a
+/// dying Fluent Bit prints are the reason; 8 KiB is dozens of lines — the
+/// banner plus the failing plugin's output — and bounds what a check-in can
+/// carry.
+const LOG_TAIL_BYTES: u64 = 8 * 1024;
 
 /// The engine name the Mesh keys a configuration body by. Matches
 /// `velox_policy::Engine`'s serialised form.
@@ -339,6 +366,15 @@ struct Engine {
     secrets: std::collections::BTreeMap<String, String>,
     /// Exported as `VELOX_STATE_DIR`; created before the engine starts.
     state: PathBuf,
+    /// When the current child was spawned and confirmed alive. `None` while
+    /// no engine is running, and kept after a death until the supervision
+    /// loop has read it: the uptime is what tells a crash from a revision
+    /// that never worked (see [`Supervision`]).
+    started: Option<Instant>,
+    /// The end of the engine log when the current child was spawned, so a
+    /// crash cause is read from this engine's own words and not from the
+    /// previous run's.
+    log_from: u64,
 }
 
 impl Engine {
@@ -391,12 +427,24 @@ impl Engine {
         }
     }
 
+    /// How long the current child had been up, if it was. Read before the
+    /// death is accounted for ([`Engine::forget_start`]); `None` for an
+    /// engine that never came up, which is a start failure, not a crash.
+    fn uptime(&self) -> Option<Duration> {
+        self.started.map(|t| t.elapsed())
+    }
+
+    fn forget_start(&mut self) {
+        self.started = None;
+    }
+
     fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
             let _ = std::fs::remove_file(self.pid_path());
         }
+        self.started = None;
     }
 
     /// Where the engine's own stdout and stderr go. Not `/dev/null`: when
@@ -488,6 +536,13 @@ impl Engine {
             .create(true)
             .append(true)
             .open(self.log_path());
+        // Where this run's output begins. A crash cause is read from here, so
+        // an engine that dies silently is not explained with the last run's
+        // error.
+        self.log_from = match &log {
+            Ok(f) => f.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        };
         let (out, err) = match log {
             Ok(f) => match f.try_clone() {
                 Ok(g) => (Stdio::from(f), Stdio::from(g)),
@@ -515,7 +570,47 @@ impl Engine {
         if !self.alive() {
             return Err("the engine exited immediately after starting".into());
         }
+        self.started = Some(Instant::now());
         Ok(())
+    }
+
+    /// The engine's own words about why it stopped: the last `[error]` line
+    /// this run wrote to the log `start()` appends to, else its last visible
+    /// line. `None` when the run wrote nothing, which is said rather than
+    /// papered over. Best effort by nature — a crash can precede the first
+    /// log line — but a line from *this* run, never the previous one's.
+    fn death_cause(&self) -> Option<String> {
+        let mut f = std::fs::File::open(self.log_path()).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len <= self.log_from {
+            return None;
+        }
+        let from = len.saturating_sub(LOG_TAIL_BYTES).max(self.log_from);
+        f.seek(std::io::SeekFrom::Start(from)).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        // A read from inside the file starts mid-line; that fragment is not a
+        // line the engine wrote and must not be reported as one.
+        let text = if from > self.log_from {
+            text.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+        } else {
+            &text
+        };
+        cause_line(text)
+    }
+
+    /// Put the previous configuration back and start on it. The one path a
+    /// bad configuration takes, whether the engine refused it inside
+    /// [`Engine::apply`] or came up and died shortly after (the crash loop of
+    /// #206): the host keeps collecting with what it had rather than
+    /// restarting a configuration that cannot work.
+    fn revert_to_previous(&mut self) -> Result<(), String> {
+        if !self.files.previous.exists() {
+            return Err("there is no previous configuration to fall back to".into());
+        }
+        std::fs::rename(&self.files.previous, &self.files.live).map_err(|e| e.to_string())?;
+        self.start()
     }
 
     /// Write, validate, promote, restart — and put the previous file back if
@@ -587,10 +682,13 @@ impl Engine {
         match self.start() {
             Ok(()) => Ok(()),
             Err(e) => {
-                if had_live && self.files.previous.exists() {
-                    let _ = std::fs::rename(&self.files.previous, &self.files.live);
-                    let _ = self.start();
-                    return Err(format!("{e} — rolled back to the previous configuration"));
+                if had_live {
+                    return match self.revert_to_previous() {
+                        Ok(()) => Err(format!("{e} — rolled back to the previous configuration")),
+                        Err(back) => Err(format!(
+                            "{e} — the previous configuration could not be restored either ({back})"
+                        )),
+                    };
                 }
                 Err(e)
             }
@@ -623,6 +721,206 @@ fn diagnostics(raw: &str) -> String {
         .collect();
     let start = tail.len().saturating_sub(5);
     tail[start..].join("\n")
+}
+
+/// What the engine said about stopping, in one line for the Mesh: the first
+/// `[error]` of the run — what actually went wrong — and, when it is a
+/// different line, the last one — the engine's own summary ("failed to
+/// initialize some components"). One without the other leaves the operator
+/// guessing which of the two they are reading; the pair is self-explaining.
+/// Falls back to `[warn]`, then to the last non-empty line, and is capped
+/// because it travels in every check-in until the engine has been stable for
+/// [`RESTART_WINDOW`] — an OpAMP message is not a log.
+fn cause_line(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let errors: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains("[error]"))
+        .collect();
+    let warnings: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains("[warn]"))
+        .collect();
+    let found: &[&str] = if !errors.is_empty() {
+        &errors
+    } else {
+        &warnings
+    };
+    let mut picked: Vec<&str> = Vec::new();
+    if let (Some(first), Some(last)) = (found.first(), found.last()) {
+        picked.push(first);
+        if first != last {
+            picked.push(last);
+        }
+    }
+    if picked.is_empty() {
+        // Untagged output: the last visible line, because an empty cause is
+        // worse than a rough one.
+        picked.extend(lines.last());
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    Some(truncate(&picked.join(" — "), 400))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// What one engine death was, as the agent can honestly tell it apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Death {
+    /// The engine died before the revision that started it had proven
+    /// itself: the revision failed, and the last-known-good configuration
+    /// goes back.
+    Revision,
+    /// The engine had been up at least [`STABLE_WINDOW`]: an ordinary crash,
+    /// restarted on the configuration it already has.
+    Crash,
+}
+
+/// The supervision loop's memory of starts, deaths and failures, split out of
+/// [`run`] so the properties #206 is about are unit-testable without spawning
+/// an engine: a start is only believed after [`STABLE_WINDOW`], a restart
+/// never clears a failure that repeats, and a death inside the window after
+/// an apply indicts the revision rather than the host.
+///
+/// The old loop's bug lived in this state machine missing entirely: every
+/// successful `start()` did `error.clear()`, so a crash every 30 s reported a
+/// clear error on every check-in in between, and nothing counted the
+/// restarts. Here a failure is retired only by [`RESTART_WINDOW`] of
+/// uninterrupted uptime — the same window the Mesh counts restarts over, so
+/// the cause line and the count disappear together.
+#[derive(Debug, Default)]
+struct Supervision {
+    /// The current engine was started by an apply and has not yet been up for
+    /// [`STABLE_WINDOW`].
+    on_trial: bool,
+    /// Start instants still inside [`RESTART_WINDOW`], oldest first.
+    restarts: VecDeque<Instant>,
+    /// The failure being reported. Set by a death or a refused start; cleared
+    /// only by [`Supervision::soak`] after [`RESTART_WINDOW`] of uptime.
+    error: String,
+}
+
+impl Supervision {
+    /// An apply succeeded and the engine it started is running. The previous
+    /// failure is retired here because the Mesh is told `APPLIED` for this
+    /// revision: health belongs to the configuration in force. If this
+    /// engine dies inside [`STABLE_WINDOW`], [`Supervision::died`] turns the
+    /// revision into `FAILED` with the new cause — the operator never sees a
+    /// green check-in after the death.
+    fn applied(&mut self) {
+        self.on_trial = true;
+        self.error.clear();
+    }
+
+    /// An apply was refused or rolled back: whatever is running is the
+    /// previous configuration, so it is not on trial for the new revision.
+    fn apply_failed(&mut self) {
+        self.on_trial = false;
+    }
+
+    /// The engine exited after `uptime`, with the cause line the log gave, if
+    /// any. Records the failure and classifies the death; the caller decides
+    /// what to start next.
+    fn died(&mut self, uptime: Duration, cause: Option<String>) -> Death {
+        let death = if self.on_trial && uptime < STABLE_WINDOW {
+            Death::Revision
+        } else {
+            Death::Crash
+        };
+        self.on_trial = false;
+        self.error = match cause {
+            Some(line) => line,
+            None => format!(
+                "the engine exited after {}s without writing a cause to its log",
+                uptime.as_secs()
+            ),
+        };
+        death
+    }
+
+    /// A start this loop made because the engine was not running. Counted,
+    /// and deliberately nothing else: retiring the failure here is the bug
+    /// #206 fixed — the old loop's `error.clear()` on every successful start
+    /// reported a crash loop as healthy on the very next check-in. What
+    /// retires a failure is uptime, not the act of restarting
+    /// ([`Supervision::soak`]).
+    fn restarted(&mut self, now: Instant) {
+        self.restarts.push_back(now);
+    }
+
+    /// Called every round with the running engine's uptime: a start that has
+    /// lasted [`STABLE_WINDOW`] is believed, and a failure is retired only
+    /// after [`RESTART_WINDOW`] of uninterrupted uptime. Never called with a
+    /// start's uptime — a restart does not clear anything, which is the
+    /// property #206 needs.
+    fn soak(&mut self, uptime: Option<Duration>) {
+        let Some(uptime) = uptime else { return };
+        if uptime >= STABLE_WINDOW {
+            self.on_trial = false;
+        }
+        if uptime >= RESTART_WINDOW {
+            self.error.clear();
+        }
+    }
+
+    /// How many starts happened inside [`RESTART_WINDOW`], dropping the ones
+    /// that have aged out — the same `>=` boundary [`Supervision::soak`] uses
+    /// to retire the failure, so the count and the cause disappear together.
+    fn restarts_in_window(&mut self, now: Instant) -> usize {
+        while self
+            .restarts
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= RESTART_WINDOW)
+        {
+            self.restarts.pop_front();
+        }
+        self.restarts.len()
+    }
+}
+
+/// Is collection healthy, in the only sense the Mesh can trust: the engine is
+/// up *and* there is no failure outstanding. A child that was just restarted
+/// is not health — that is the lesson of #206.
+fn healthy(engine_up: bool, error: &str) -> bool {
+    engine_up && error.is_empty()
+}
+
+/// The health line the Mesh shows under the agent: a host that has restarted
+/// its engine inside the window is recovering, and says so with the count;
+/// one whose engine is gone says stopped. `running` is only claimed when
+/// there is nothing outstanding.
+fn health_status(engine_up: bool, error: &str, restarts: usize) -> String {
+    if !error.is_empty() {
+        if !engine_up {
+            "stopped".into()
+        } else if restarts > 0 {
+            format!(
+                "restarting ({restarts} in {} min)",
+                RESTART_WINDOW.as_secs() / 60
+            )
+        } else {
+            "restarting".into()
+        }
+    } else if engine_up {
+        "running".into()
+    } else {
+        "stopped".into()
+    }
 }
 
 /// Check in forever. Returns only on an unrecoverable local problem; a Mesh
@@ -677,6 +975,8 @@ pub async fn run() -> Result<(), String> {
         creds: None,
         secrets: Default::default(),
         state: paths.engine_state(),
+        started: None,
+        log_from: 0,
     };
     // A restart of the agent must not stop collection: if a live config is
     // already on disk, bring the engine up on it before the first check-in.
@@ -692,7 +992,9 @@ pub async fn run() -> Result<(), String> {
     let mut seq = 0u64;
     let mut applied_hash = String::new();
     let mut status = velox_opamp::RemoteConfigStatuses::Unset;
-    let mut error = String::new();
+    // The engine's starts, deaths and the failure in force. Everything the
+    // Mesh is told about engine health comes from here.
+    let mut supervision = Supervision::default();
     // What this host costs (usage.rs), carried on every check-in in the
     // description's non-identifying attributes — the OpAMP slot for facts
     // about the agent that change — so the fleet view can show CPU, memory
@@ -706,47 +1008,102 @@ pub async fn run() -> Result<(), String> {
     loop {
         seq += 1;
 
+        // A start is believed, and a failure retired, only after enough quiet
+        // uptime — never by the restart itself (see `Supervision`).
+        let uptime = if engine.alive() {
+            engine.uptime()
+        } else {
+            None
+        };
+        supervision.soak(uptime);
+
         // Supervise, not just report: an engine that died — OOM, a kill, a
-        // crash — is brought back on the configuration it already has. This
-        // is the agent's whole job between check-ins, and it happens whether
-        // or not the Mesh is reachable.
+        // crash, a policy whose `tail` inputs cannot open their watches — is
+        // brought back on the configuration it already has, or, when the death
+        // indicts the configuration it was just given, on the last one that
+        // worked. This is the agent's whole job between check-ins, and it
+        // happens whether or not the Mesh is reachable.
         if !engine.alive() && engine.files.live.exists() {
-            match engine.start() {
-                Ok(()) => {
-                    eprintln!("velox-agent: engine was down, restarted it");
-                    error.clear();
-                    restart_backoff = 1;
+            if let Some(uptime) = engine.uptime() {
+                // It had come up and is gone: classify the death from how long
+                // it lasted, and keep its own words as the cause.
+                match supervision.died(uptime, engine.death_cause()) {
+                    Death::Revision => {
+                        // It came up on a revision and died inside
+                        // STABLE_WINDOW: the revision failed, which is a fact
+                        // about the policy, not about the host. The hash is
+                        // still echoed back so the Mesh says WHICH revision
+                        // failed — exactly as a refused apply already does —
+                        // and the previous file comes back.
+                        status = velox_opamp::RemoteConfigStatuses::Failed;
+                        match engine.revert_to_previous() {
+                            Ok(()) => {
+                                supervision.restarted(Instant::now());
+                                eprintln!(
+                                    "velox-agent: {applied_hash} failed: the engine exited after {}s — rolled back to the previous configuration",
+                                    uptime.as_secs()
+                                );
+                            }
+                            Err(e) => {
+                                supervision.error = format!(
+                                    "{} — the previous configuration could not be restored: {e}",
+                                    supervision.error
+                                );
+                                eprintln!("velox-agent: refused: {}", supervision.error);
+                            }
+                        }
+                    }
+                    Death::Crash => eprintln!(
+                        "velox-agent: the engine died after {}s: {}",
+                        uptime.as_secs(),
+                        supervision.error
+                    ),
                 }
-                Err(e) => {
-                    error = e;
-                    eprintln!(
-                        "velox-agent: engine will not start ({error}); retrying in {restart_backoff}s"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(restart_backoff)).await;
-                    restart_backoff = (restart_backoff * 2).min(60);
+                engine.forget_start();
+            }
+            if !engine.alive() {
+                match engine.start() {
+                    Ok(()) => {
+                        supervision.restarted(Instant::now());
+                        eprintln!("velox-agent: engine was down, restarted it");
+                        restart_backoff = 1;
+                    }
+                    Err(e) => {
+                        // A refused start is a failure in the same slot: it is
+                        // not cleared by the next successful spawn, only by
+                        // RESTART_WINDOW of uptime (Supervision::soak).
+                        supervision.error = e;
+                        eprintln!(
+                            "velox-agent: engine will not start ({}); retrying in {restart_backoff}s",
+                            supervision.error
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(restart_backoff)).await;
+                        restart_backoff = (restart_backoff * 2).min(60);
+                    }
                 }
             }
         }
 
         let usage = meter.round(engine.child.as_ref().map(|c| c.id()));
+        let engine_up = engine.alive();
+        let restarts = supervision.restarts_in_window(Instant::now());
         let msg = velox_opamp::AgentToServer {
             instance_uid: id.instance_uid.clone(),
             sequence_num: seq,
-            agent_description: Some(describe(&engine_version, engine.alive(), &usage)),
+            agent_description: Some(describe(&engine_version, engine_up, &usage, restarts)),
             remote_config_status: Some(velox_opamp::RemoteConfigStatus {
                 last_remote_config_hash: applied_hash.clone(),
                 status,
-                error_message: error.clone(),
+                error_message: supervision.error.clone(),
             }),
             health: Some(velox_opamp::ComponentHealth {
-                healthy: engine.alive(),
+                // Green means the engine is up and nothing is outstanding —
+                // not "a child process exists", which is exactly what a crash
+                // loop looked like to the operator in #206.
+                healthy: healthy(engine_up, &supervision.error),
                 start_time_unix_nano: started,
-                last_error: error.clone(),
-                status: if engine.alive() {
-                    "running".into()
-                } else {
-                    "stopped".into()
-                },
+                last_error: supervision.error.clone(),
+                status: health_status(engine_up, &supervision.error, restarts),
                 status_time_unix_nano: 0,
                 component_health_map: Default::default(),
             }),
@@ -794,9 +1151,10 @@ pub async fn run() -> Result<(), String> {
                                 .is_some_and(|c| c.config_hash != applied_hash);
                             if !config_coming && engine.files.live.exists() {
                                 if let Err(e) = engine.start() {
-                                    error = e;
+                                    supervision.error = e;
                                     eprintln!(
-                                        "velox-agent: could not restart on the new credential: {error}"
+                                        "velox-agent: could not restart on the new credential: {}",
+                                        supervision.error
                                     );
                                 }
                             }
@@ -819,9 +1177,10 @@ pub async fn run() -> Result<(), String> {
                                 .is_some_and(|c| c.config_hash != applied_hash);
                             if !config_coming && engine.files.live.exists() {
                                 if let Err(e) = engine.start() {
-                                    error = e;
+                                    supervision.error = e;
                                     eprintln!(
-                                        "velox-agent: could not restart on the new secrets: {error}"
+                                        "velox-agent: could not restart on the new secrets: {}",
+                                        supervision.error
                                     );
                                 }
                             }
@@ -846,7 +1205,10 @@ pub async fn run() -> Result<(), String> {
                                         Ok(()) => {
                                             applied_hash = cfg.config_hash;
                                             status = velox_opamp::RemoteConfigStatuses::Applied;
-                                            error.clear();
+                                            // A new subject: the engine that
+                                            // just started is on trial for
+                                            // STABLE_WINDOW.
+                                            supervision.applied();
                                             eprintln!("velox-agent: applied {applied_hash}");
                                         }
                                         Err(e) => {
@@ -854,14 +1216,19 @@ pub async fn run() -> Result<(), String> {
                                             // Mesh can say WHICH revision failed.
                                             applied_hash = cfg.config_hash;
                                             status = velox_opamp::RemoteConfigStatuses::Failed;
-                                            error = e;
-                                            eprintln!("velox-agent: refused: {error}");
+                                            supervision.apply_failed();
+                                            supervision.error = e;
+                                            eprintln!(
+                                                "velox-agent: refused: {}",
+                                                supervision.error
+                                            );
                                         }
                                     },
                                     None => {
                                         applied_hash = cfg.config_hash;
                                         status = velox_opamp::RemoteConfigStatuses::Failed;
-                                        error = format!(
+                                        supervision.apply_failed();
+                                        supervision.error = format!(
                                             "the policy carries no '{FLUENT_BIT}' or '{FLUENT_BIT_YAML}' configuration"
                                         );
                                     }
@@ -923,12 +1290,14 @@ async fn report_fatal(id: &Identity, message: &str) -> Result<(), String> {
 
 /// The agent's description for a check-in: what identifies the install
 /// (the same three facts `enrol` sent) and what changes round to round —
-/// the engine and its version, whether it is up, and the host usage. The
-/// Mesh merges the non-identifying map into the agent's stored attributes.
+/// the engine and its version, whether it is up, how often it has been
+/// restarted inside [`RESTART_WINDOW`], and the host usage. The Mesh merges
+/// the non-identifying map into the agent's stored attributes.
 fn describe(
     engine_version: &str,
     engine_up: bool,
     usage: &crate::usage::Usage,
+    restarts: usize,
 ) -> velox_opamp::AgentDescription {
     let mut non_identifying = std::collections::BTreeMap::new();
     non_identifying.insert("velox.engine".to_string(), FLUENT_BIT.to_string());
@@ -946,6 +1315,11 @@ fn describe(
         "velox.engine.up".to_string(),
         if engine_up { "true" } else { "false" }.to_string(),
     );
+    // A restart count is the fact that was missing in #206: an engine that
+    // comes back every 30 s looks "up" on any check-in sampled between the
+    // crashes. Sent every round (never omitted at 0) because the Mesh merges,
+    // so the attribute has to be overwritten to fall back to zero.
+    non_identifying.insert("velox.engine.restarts".to_string(), restarts.to_string());
     if let Some(p) = usage.cpu_percent {
         non_identifying.insert("velox.agent.cpu_percent".to_string(), format!("{p}"));
     }
@@ -991,6 +1365,170 @@ mod tests {
         assert!(out.contains("three"), "{out}");
     }
     use super::*;
+
+    /// #206: a configuration whose engine comes up and dies shortly after is a
+    /// FAILED revision, and one that dies after proving itself is an ordinary
+    /// crash — the two lead to different actions (rollback vs restart), so the
+    /// boundary has to be a tested fact, not a hope.
+    #[test]
+    fn a_death_inside_the_window_after_an_apply_indicts_the_revision() {
+        let mut s = Supervision::default();
+        s.applied();
+        // The observed crash loop: up at the spawn, dead as the tail inputs
+        // open their watches ~30 s later.
+        assert_eq!(
+            s.died(Duration::from_secs(28), Some("boom".into())),
+            Death::Revision
+        );
+        assert_eq!(s.error, "boom");
+
+        // An engine that was up for longer than the window proved the
+        // configuration; its death is a crash, and the revision stands.
+        let mut s = Supervision::default();
+        s.applied();
+        assert_eq!(s.died(STABLE_WINDOW, Some("oom".into())), Death::Crash);
+
+        // No apply, no trial: the agent's boot-time start can only crash.
+        let mut s = Supervision::default();
+        assert_eq!(s.died(Duration::from_secs(1), None), Death::Crash);
+        // A cause the engine did not write is stated, not invented.
+        assert!(s.error.contains("without writing a cause"), "{}", s.error);
+    }
+
+    /// The heart of #206. The old loop did `error.clear()` on every successful
+    /// restart, so the check-in after each crash was green. Here a restart
+    /// cannot clear anything: only uninterrupted uptime can, and the cause
+    /// from the second crash replaces the first.
+    #[test]
+    fn a_restart_does_not_clear_the_failure_a_repeat_crash_proves() {
+        let mut s = Supervision::default();
+        s.applied();
+        let t0 = Instant::now();
+        assert_eq!(
+            s.died(Duration::from_secs(30), Some("inotify: EMFILE".into())),
+            Death::Revision
+        );
+        assert_eq!(s.error, "inotify: EMFILE");
+
+        // The loop restarted the engine — the exact call where the old code
+        // cleared the error — and one poll later it is alive again.
+        s.restarted(t0);
+        assert_eq!(
+            s.error, "inotify: EMFILE",
+            "a restart talked the agent out of a real failure (#206)"
+        );
+        s.soak(Some(Duration::from_secs(29)));
+        assert_eq!(
+            s.error, "inotify: EMFILE",
+            "a 29 s-old restart talked the agent out of a real failure"
+        );
+        assert!(
+            !healthy(true, &s.error),
+            "the Mesh would show green while the engine is still in its crash window"
+        );
+
+        // It died again. The count grows and the newest cause is the one the
+        // operator sees.
+        assert_eq!(
+            s.died(
+                Duration::from_secs(30),
+                Some("inotify: EMFILE (second)".into())
+            ),
+            Death::Crash
+        );
+        s.restarted(t0 + Duration::from_secs(30));
+        assert_eq!(s.error, "inotify: EMFILE (second)");
+        assert_eq!(s.restarts_in_window(t0 + Duration::from_secs(30)), 2);
+        assert_eq!(health_status(true, &s.error, 2), "restarting (2 in 5 min)");
+    }
+
+    /// The failure is retired by five quiet minutes, and the count with it, so
+    /// a single crash does not leave a host yellow forever — and a crash that
+    /// keeps repeating never gets there.
+    #[test]
+    fn a_failure_is_retired_only_after_the_restart_window_of_uptime() {
+        let mut s = Supervision::default();
+        let t0 = Instant::now();
+        s.died(Duration::from_secs(30), Some("boom".into()));
+        s.restarted(t0);
+
+        s.soak(Some(RESTART_WINDOW - Duration::from_secs(1)));
+        assert_eq!(s.error, "boom", "retired before the window was over");
+        assert_eq!(
+            s.restarts_in_window(t0 + RESTART_WINDOW - Duration::from_secs(1)),
+            1
+        );
+
+        s.soak(Some(RESTART_WINDOW));
+        assert!(s.error.is_empty(), "a quiet window must clear the failure");
+        assert_eq!(
+            s.restarts_in_window(t0 + RESTART_WINDOW),
+            0,
+            "the count must age out with the failure, at the same boundary"
+        );
+        assert!(healthy(true, &s.error));
+        assert_eq!(health_status(true, &s.error, 0), "running");
+    }
+
+    /// The window constants are the contract the Mesh text is built from; if
+    /// one moves, the test says so instead of the status quietly lying.
+    #[test]
+    fn the_windows_are_named_and_the_status_quotes_the_restart_one() {
+        assert_eq!(STABLE_WINDOW, Duration::from_secs(60));
+        assert_eq!(RESTART_WINDOW, Duration::from_secs(300));
+        assert_eq!(health_status(true, "boom", 3), "restarting (3 in 5 min)");
+        assert_eq!(health_status(false, "boom", 3), "stopped");
+        assert_eq!(health_status(true, "", 0), "running");
+        assert_eq!(health_status(false, "", 0), "stopped");
+    }
+
+    /// The count and the up/down flag reach the Mesh through the description's
+    /// non-identifying attributes — the existing per-round slot, not a second
+    /// reporting channel — and 0 is sent rather than omitted so the Mesh's
+    /// merge can never leave a stale nonzero count on screen.
+    #[test]
+    fn the_check_in_carries_the_restart_count_every_round() {
+        let usage = crate::usage::Usage::default();
+        let busy = describe("5.2.0", true, &usage, 4);
+        assert_eq!(
+            busy.non_identifying_attributes["velox.engine.restarts"],
+            "4"
+        );
+        assert_eq!(busy.non_identifying_attributes["velox.engine.up"], "true");
+        let quiet = describe("5.2.0", true, &usage, 0);
+        assert_eq!(
+            quiet.non_identifying_attributes["velox.engine.restarts"],
+            "0"
+        );
+        let down = describe("5.2.0", false, &usage, 1);
+        assert_eq!(down.non_identifying_attributes["velox.engine.up"], "false");
+    }
+
+    /// The cause the operator reads is the engine's own words: the first
+    /// error (what went wrong) and the engine's summary when it differs.
+    #[test]
+    fn the_cause_line_names_what_went_wrong_and_what_the_engine_concluded() {
+        let log = "Fluent Bit v5.2.0\n\
+                   * Copyright (C) 2015-2026 The Fluent Bit Authors\n\
+                   [2026/12/05 10:00:01] [error] [in_tail] inotify: The user limit on the total number of inotify instances was reached (EMFILE)\n\
+                   [2026/12/05 10:00:01] [error] [in_tail] inotify: The user limit on the total number of inotify instances was reached (EMFILE)\n\
+                   [2026/12/05 10:00:01] [error] [engine] failed to initialize some components\n";
+        let line = cause_line(log).expect("an error line");
+        assert!(line.contains("EMFILE"), "{line}");
+        assert!(line.contains("failed to initialize"), "{line}");
+        assert!(!line.contains("Copyright"), "{line}");
+        // Deduplicated: the same error six times is one fact.
+        assert_eq!(line.matches("EMFILE").count(), 1, "{line}");
+
+        // Untagged output still says something, and a silent run says nothing.
+        assert_eq!(cause_line("one\ntwo\n").as_deref(), Some("two"));
+        // A single repeated warning is reported once.
+        let w = cause_line("[warn] a\n[warn] a\n").unwrap();
+        assert_eq!(w, "[warn] a");
+        assert_eq!(cause_line(" \n\n"), None);
+        let long = cause_line(&format!("[error] {}\n", "x".repeat(1000))).unwrap();
+        assert!(long.chars().count() <= 401, "{}", long.chars().count());
+    }
 
     /// The credential never lands world-readable, and the identity survives a
     /// round trip through the file.

@@ -26,6 +26,11 @@ velox-opamp = { path = "../velox-opamp" }
 velox-policy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The Spec 2.0 configuration the engine runs is a Fluent Bit YAML document
+# (ADR-074), and the inotify preflight reads it as one instead of matching
+# lines: the workspace already carries this crate for `velox-policy`, so the
+# lockfile does not change.
+serde_yaml.workspace = true
 # The check-in loop. Outbound only: the agent has no listening socket, which
 # is what lets it live behind NAT (ARCHITECTURE.md §4.3).
 reqwest.workspace = true
