@@ -858,6 +858,34 @@ mod server {
         /// save never moves it (the reset action does, explicitly).
         #[serde(default)]
         pub retention_days: Option<u32>,
+        /// Data tiers chosen in the wizard (ADR-077 amendment 1);
+        /// `create_cluster` only, like `version`: tiers change day-2 through
+        /// their own path (PR6), never through a save.
+        #[serde(default)]
+        pub tiers: Option<TiersReq>,
+    }
+
+    /// The wizard's data tiers: hot, the warm and/or cold it adds, and the
+    /// lifecycle days — a day count for exactly the tiers present.
+    #[derive(Deserialize)]
+    pub struct TiersReq {
+        pub hot: TierReq,
+        #[serde(default)]
+        pub warm: Option<TierReq>,
+        #[serde(default)]
+        pub cold: Option<TierReq>,
+        pub days: crate::tiers::Lifecycle,
+    }
+
+    /// One tier: nodes, memory (request = limit), disk, and an optional CPU
+    /// request (the limit is twice it); no CPU = derived from the memory.
+    #[derive(Deserialize)]
+    pub struct TierReq {
+        pub nodes: u32,
+        pub memory: String,
+        pub disk: String,
+        #[serde(default)]
+        pub cpu: Option<String>,
     }
 
     /// One deployment's retention, for the edit tab (ADR-062).
@@ -878,6 +906,9 @@ mod server {
         /// The OTel stack's own policies, one row each, when the stack is
         /// installed; empty otherwise. They follow `days` too.
         pub otel: Vec<OtelRetention>,
+        /// A tiered deployment's lifecycle (ADR-077 amendment 1); `days` is
+        /// then its total, and there is no default to reset to.
+        pub tiers: Option<crate::tiers::Lifecycle>,
     }
 
     /// One of the OTel stack's ISM policies (ADR-062 §6). In a status,
@@ -1265,6 +1296,109 @@ mod server {
         }
     }
 
+    /// Check a tiered create against the tier rules (`tiers`), before
+    /// anything is written (#52), and turn it into the topology's sizes. Every
+    /// message names the tier: the wizard shows it next to that row.
+    pub fn parse_tiers(
+        purpose: &str,
+        req: TiersReq,
+    ) -> Result<(crate::topology::TierSet, crate::tiers::Lifecycle), String> {
+        use crate::tiers::Tier;
+        if purpose == "search" {
+            return Err(
+                "data tiers are for observability and security deployments; a search \
+                 deployment keeps its indices on one tier"
+                    .into(),
+            );
+        }
+        // Days for exactly the tiers added: a count for an absent tier (or a
+        // tier without one) is a form out of step with itself, not something
+        // to guess a lifecycle from.
+        for (t, added, days) in [
+            (Tier::Warm, req.warm.is_some(), req.days.warm),
+            (Tier::Cold, req.cold.is_some(), req.days.cold),
+        ] {
+            match (added, days.is_some()) {
+                (true, false) => return Err(format!("{} tier: added without its days", t.name())),
+                (false, true) => {
+                    return Err(format!(
+                        "{} tier: days given for a tier that is not added",
+                        t.name()
+                    ))
+                }
+                _ => {}
+            }
+        }
+        req.days.validate()?;
+        let size = |t: Tier, r: TierReq| -> Result<crate::topology::TierSize, String> {
+            let name = t.name();
+            let min = crate::tiers::min_nodes(t);
+            if r.nodes < min {
+                return Err(format!(
+                    "{name} tier: at least {min} nodes, so every index keeps a replica \
+                     on a second node of the tier"
+                ));
+            }
+            crate::k8s::memory_check(&r.memory).map_err(|e| format!("{name} tier: {e:#}"))?;
+            crate::tiers::disk_check(t, &r.memory, &r.disk)?;
+            let cpu = match r.cpu.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                Some(c) => {
+                    crate::tiers::cpu_from_request(c).map_err(|e| format!("{name} tier: {e}"))?
+                }
+                None => crate::tiers::cpu_for(t.kind(), &r.memory)
+                    .ok_or_else(|| format!("{name} tier: invalid memory '{}'", r.memory))?,
+            };
+            Ok(crate::topology::TierSize {
+                nodes: r.nodes,
+                memory: r.memory,
+                disk: r.disk,
+                cpu: Some(cpu),
+            })
+        };
+        Ok((
+            crate::topology::TierSet {
+                hot: size(Tier::Hot, req.hot)?,
+                warm: req.warm.map(|r| size(Tier::Warm, r)).transpose()?,
+                cold: req.cold.map(|r| size(Tier::Cold, r)).transpose()?,
+            },
+            req.days,
+        ))
+    }
+
+    /// A hot-only create keeps ADR-016's floor: at least 3 nodes, so every
+    /// index keeps a replica on a second node. `None` is the wizard's "" — the
+    /// 3-node default. Create only: a save is `node_scale_check`'s.
+    pub fn hot_only_nodes_check(replicas: Option<u32>) -> Result<(), String> {
+        match replicas {
+            Some(n) if n < crate::tiers::min_nodes(crate::tiers::Tier::Hot) => Err(format!(
+                "{n} nodes: a deployment needs at least 3 nodes, so every index keeps a \
+                 replica on a second node"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// What a save may do with a deployment's purpose and retention.
+    /// `Ok(true)` = reset the retention to the new purpose's default (ADR-062,
+    /// an untiered purpose change). A tiered deployment's retention is its
+    /// lifecycle, so it is kept across observability ↔ security; and it
+    /// cannot become `search` (tiers are not offered for search, and removing
+    /// them is a day-2 operation of its own).
+    pub fn tiered_save_rule(
+        before_purpose: &str,
+        purpose: &str,
+        tiered: bool,
+    ) -> Result<bool, String> {
+        if tiered && purpose == "search" {
+            return Err(
+                "this deployment has data tiers, which a search deployment does not \
+                 use; keep it observability or security"
+                    .into(),
+            );
+        }
+        Ok(!tiered && before_purpose != purpose)
+    }
+
     /// Turn the wizard's free-form override fields into typed `CreateOverrides`.
     ///
     /// A non-empty `nodes` that isn't a number is a REFUSAL, not a fallback
@@ -1319,6 +1453,8 @@ mod server {
             version: None,
             // Set by the create handler / a purpose change only (ADR-062).
             retention: None,
+            // Set by the create handler only (ADR-077 amendment 1).
+            tiers: None,
         })
     }
 
@@ -1831,6 +1967,21 @@ mod server {
         // The wizard's version choice (ADR-048 rev. 2). Only the create path
         // passes it on; `save_cluster` deliberately does not.
         ov.version = req.version.clone();
+        // ADR-077 amendment 1: data tiers, checked before anything exists. The
+        // lifecycle's total is the retention, so a different retention in the
+        // same request is a contradiction, not a choice.
+        if let Some(t) = req.tiers {
+            let (sizes, days) = parse_tiers(&purpose, t).map_err(ApiError::bad_request)?;
+            if req.retention_days.is_some_and(|d| d != days.total()) {
+                return Err(ApiError::bad_request(
+                    "the tiers set the retention: the sum of their days",
+                ));
+            }
+            ov.retention = Some((days.total(), crate::retention::Source::Override));
+            ov.tiers = Some((sizes, days));
+        } else {
+            hot_only_nodes_check(ov.replicas).map_err(ApiError::bad_request)?;
+        }
         // ADR-062: every new non-search deployment carries its retention on
         // the CR — the wizard's choice, else the installation default — so the
         // applier never has to consult the (changeable) default later.
@@ -1838,6 +1989,7 @@ mod server {
             .await
             .map_err(ApiError::internal)?
             .for_purpose(&purpose)
+            .filter(|_| ov.tiers.is_none())
         {
             // An explicit choice is an override: the admin's "apply default
             // to existing deployments" must never move it.
@@ -1928,7 +2080,9 @@ mod server {
         let before = crate::k8s::retention_of(&dep)
             .await
             .map_err(ApiError::internal)?;
-        if before.purpose != purpose {
+        let reset = tiered_save_rule(&before.purpose, &purpose, before.tiers.is_some())
+            .map_err(ApiError::bad_request)?;
+        if reset {
             ov.retention = crate::retention::get()
                 .await
                 .map_err(ApiError::internal)?
@@ -2200,6 +2354,12 @@ mod server {
     }
 
     // ───────────────────────── handlers: sizing (ADR-016) ──────────────
+
+    /// Every number the wizard needs to propose and check data tiers the way
+    /// `parse_tiers` will (ADR-077 amendment 1). Static, like the presets.
+    async fn tier_defaults() -> Json<crate::tiers::Defaults> {
+        Json(crate::tiers::defaults())
+    }
 
     /// The preset sizing tiers, resolved from `k8s::sizing()` (the single
     /// source). No args → GET. The wizard renders its size cards from this
@@ -3073,6 +3233,25 @@ mod server {
         Ok(StatusCode::OK)
     }
 
+    /// The "apply default to existing deployments" outcome for a tiered
+    /// deployment: skipped as `tiered`, before any other rule.
+    pub fn retention_action_for(tiered: bool) -> Option<&'static str> {
+        tiered.then_some("tiered")
+    }
+
+    /// "Reset to default" on a tiered deployment is refused: it would write a
+    /// flat policy over the tiered one.
+    pub fn reset_gate_for_tiers(tiered: bool) -> Result<(), String> {
+        if tiered {
+            return Err(
+                "this deployment's lifecycle comes from its data tiers; it has \
+                        no default to reset to"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// The admin's explicit "apply the default to existing deployments".
     /// Sequential and reported per deployment. It moves only deployments that
     /// inherit the default: a value chosen for a deployment (`override`) and a
@@ -3110,6 +3289,12 @@ mod server {
                     cr.source.as_deref(),
                     &defaults,
                 );
+                // A tiered deployment's lifecycle is its own (ADR-077
+                // amendment 1): a flat default written over it would undo the
+                // tiers. Skipped before anything else is asked.
+                if let Some(skip) = retention_action_for(cr.tiers.is_some()) {
+                    return Ok((skip, own, Vec::new()));
+                }
                 // Asked only when it matters: an override skips without a
                 // write, whatever the deployment is doing.
                 let settled = source == crate::retention::Source::Default
@@ -3117,9 +3302,13 @@ mod server {
                 if let Some(skip) = crate::retention::apply_skip(source, settled) {
                     return Ok((skip, own, Vec::new()));
                 }
-                let outcome =
-                    crate::profiles::ensure_retention(&dep, days, cr.stamp.as_deref(), false)
-                        .await?;
+                let outcome = crate::profiles::ensure_retention(
+                    &dep,
+                    crate::profiles::Lifecycle::Flat(days),
+                    cr.stamp.as_deref(),
+                    false,
+                )
+                .await?;
                 // The stack's policies follow the same value, each skipped on
                 // its own if someone customized it (ADR-062 §6).
                 let otel = if cr.otel_stack {
@@ -3207,7 +3396,9 @@ mod server {
         let (state, detail) = if days.is_none() {
             ("none".to_string(), String::new())
         } else {
-            match crate::profiles::retention_state(dep, cr.stamp.as_deref()).await {
+            match crate::profiles::retention_state(dep, cr.stamp.as_deref(), cr.tiers.is_some())
+                .await
+            {
                 Ok(s) => (s.to_string(), String::new()),
                 Err(e) => ("unreachable".to_string(), format!("{e:#}")),
             }
@@ -3235,7 +3426,10 @@ mod server {
         Ok(RetentionStatus {
             purpose: cr.purpose,
             days,
-            default_days,
+            // A tiered deployment has no default to reset to: its lifecycle
+            // is its own (ADR-077 amendment 1).
+            default_days: default_days.filter(|_| cr.tiers.is_none()),
+            tiers: cr.tiers.as_deref().and_then(crate::tiers::Lifecycle::parse),
             source: source.to_string(),
             state,
             detail,
@@ -3254,6 +3448,7 @@ mod server {
         let cr = crate::k8s::retention_of(&dep)
             .await
             .map_err(ApiError::internal)?;
+        reset_gate_for_tiers(cr.tiers.is_some()).map_err(ApiError::bad_request)?;
         let days = crate::retention::get()
             .await
             .map_err(ApiError::internal)?
@@ -3270,9 +3465,14 @@ mod server {
                 .await
                 .map_err(ApiError::internal)?,
         )?;
-        crate::profiles::ensure_retention(&dep, days, cr.stamp.as_deref(), true)
-            .await
-            .map_err(ApiError::internal)?;
+        crate::profiles::ensure_retention(
+            &dep,
+            crate::profiles::Lifecycle::Flat(days),
+            cr.stamp.as_deref(),
+            true,
+        )
+        .await
+        .map_err(ApiError::internal)?;
         // The stack's policies too: "restore default" is the one path that
         // overwrites them when customized, as it does `velox-retention`.
         let otel = if cr.otel_stack {
@@ -3671,6 +3871,7 @@ mod server {
         RoutePolicy { path: "/reset_admin_password_random", policy: TenantScoped, note: "rewrites the deployment's admin Secret with a generated value; same surface as /reset_admin_password." },
         // -- stateless helpers ---------------------------------------------
         RoutePolicy { path: "/sizing_presets", policy: Authenticated, note: "static preset table (k8s::sizing) — no cluster read." },
+        RoutePolicy { path: "/tier_defaults", policy: Authenticated, note: "static tier rules (tiers::defaults) — no cluster read." },
         RoutePolicy { path: "/custom_sizing", policy: Authenticated, note: "pure arithmetic on the submitted numbers." },
         RoutePolicy { path: "/retention_defaults", policy: Authenticated, note: "the installation's default retention days per purpose, shown by the create wizard — no deployment, no secret (ADR-062)." },
         RoutePolicy { path: "/available_versions", policy: Authenticated, note: "the pinned catalog + the hourly upstream check — installation-wide data, no cluster read (ADR-048 rev. 2)." },
@@ -3724,6 +3925,7 @@ mod server {
             .route(p("/upgrade_options"), post(upgrade_options))
             .route(p("/upgrade_cluster"), post(upgrade_cluster))
             .route(p("/sizing_presets"), get(sizing_presets))
+            .route(p("/tier_defaults"), get(tier_defaults))
             .route(p("/custom_sizing"), post(custom_sizing))
             .route(p("/apply_recipe"), post(apply_recipe))
             .route(p("/disable_recipe"), post(disable_recipe))
@@ -3806,6 +4008,186 @@ mod server {
         #[test]
         fn every_mounted_route_is_declared() {
             let _ = routes();
+        }
+
+        fn tier_req(nodes: u32, memory: &str, disk: &str) -> TierReq {
+            TierReq {
+                nodes,
+                memory: memory.into(),
+                disk: disk.into(),
+                cpu: None,
+            }
+        }
+
+        /// Hot 3 × 2Gi/32Gi for 3 days, plus the tiers and days given.
+        fn req(
+            warm: Option<TierReq>,
+            cold: Option<TierReq>,
+            warm_days: bool,
+            cold_days: bool,
+        ) -> TiersReq {
+            TiersReq {
+                hot: tier_req(3, "2Gi", "32Gi"),
+                warm,
+                cold,
+                days: crate::tiers::Lifecycle {
+                    hot: 3,
+                    warm: warm_days.then_some(7),
+                    cold: cold_days.then_some(14),
+                },
+            }
+        }
+
+        fn tiers_req() -> TiersReq {
+            req(
+                Some(tier_req(2, "2Gi", "256Gi")),
+                Some(tier_req(2, "2Gi", "1024Gi")),
+                true,
+                true,
+            )
+        }
+
+        #[test]
+        fn tiers_may_be_hot_and_cold() {
+            let (set, days) = parse_tiers(
+                "observability",
+                req(None, Some(tier_req(2, "2Gi", "1024Gi")), false, true),
+            )
+            .unwrap();
+            assert!(set.warm.is_none());
+            assert_eq!(set.cold.unwrap().nodes, 2);
+            assert_eq!(days.cold, Some(14));
+            assert_eq!(days.warm, None);
+        }
+
+        #[test]
+        fn days_must_match_the_tiers_present() {
+            let cold = || Some(tier_req(2, "2Gi", "1024Gi"));
+            // warm days without a warm tier
+            let e = parse_tiers("observability", req(None, cold(), true, true)).unwrap_err();
+            assert!(e.contains("warm"), "{e}");
+            assert!(e.contains("not added"), "{e}");
+            // a cold tier without cold days
+            let e = parse_tiers("observability", req(None, cold(), false, false)).unwrap_err();
+            assert!(e.contains("cold tier: added without its days"), "{e}");
+            // hot alone
+            let e = parse_tiers("observability", req(None, None, false, false)).unwrap_err();
+            assert!(e.contains("warm or cold"), "{e}");
+        }
+
+        #[test]
+        fn a_hot_only_create_needs_three_nodes() {
+            assert!(hot_only_nodes_check(Some(2))
+                .unwrap_err()
+                .contains("at least 3"));
+            assert!(hot_only_nodes_check(Some(3)).is_ok());
+            assert!(hot_only_nodes_check(Some(6)).is_ok());
+            assert!(hot_only_nodes_check(None).is_ok()); // "" = the 3-node default
+        }
+
+        #[test]
+        fn tiers_are_refused_for_search() {
+            let e = parse_tiers("search", tiers_req()).unwrap_err();
+            assert!(e.contains("search"), "{e}");
+            assert!(parse_tiers("security", tiers_req()).is_ok());
+        }
+
+        #[test]
+        fn a_tier_below_its_minimum_nodes_is_refused() {
+            let mut r = tiers_req();
+            r.warm.as_mut().unwrap().nodes = 1;
+            let e = parse_tiers("observability", r).unwrap_err();
+            assert!(e.contains("warm") && e.contains('2'), "{e}");
+        }
+
+        #[test]
+        fn a_disk_beyond_the_ratio_is_refused() {
+            let mut r = tiers_req();
+            r.hot.disk = "65Gi".into();
+            let e = parse_tiers("observability", r).unwrap_err();
+            assert!(e.contains("1:32"), "{e}");
+        }
+
+        #[test]
+        fn a_tier_memory_out_of_bounds_is_refused() {
+            let mut r = tiers_req();
+            r.cold.as_mut().unwrap().memory = "512Mi".into();
+            let e = parse_tiers("observability", r).unwrap_err();
+            assert!(e.contains("cold"), "{e}");
+        }
+
+        #[test]
+        fn tier_days_out_of_range_are_refused() {
+            let mut r = tiers_req();
+            r.days.hot = 0;
+            assert!(parse_tiers("observability", r).is_err());
+        }
+
+        #[test]
+        fn a_valid_tier_request_parses_with_derived_cpu() {
+            let (sizes, days) = parse_tiers("observability", tiers_req()).unwrap();
+            assert_eq!(days, crate::tiers::Lifecycle::DEFAULT);
+            assert_eq!(sizes.hot.nodes, 3);
+            assert_eq!(sizes.cold.as_ref().unwrap().disk, "1024Gi");
+            assert_eq!(sizes.hot.cpu, Some(("500m".into(), "1".into())));
+            let mut r = tiers_req();
+            r.hot.cpu = Some("2".into());
+            let (sizes, _) = parse_tiers("observability", r).unwrap();
+            assert_eq!(sizes.hot.cpu, Some(("2".into(), "4".into())));
+            let mut r = tiers_req();
+            r.hot.cpu = Some("1500m".into());
+            let (sizes, _) = parse_tiers("observability", r).unwrap();
+            assert_eq!(sizes.hot.cpu, Some(("1500m".into(), "3".into())));
+        }
+
+        #[test]
+        fn a_tier_cpu_below_the_floor_or_malformed_is_refused() {
+            for bad in ["100m", "abc", "0"] {
+                let mut r = tiers_req();
+                r.warm.as_mut().unwrap().cpu = Some(bad.into());
+                let e = parse_tiers("observability", r).unwrap_err();
+                assert!(e.contains("warm"), "{bad}: {e}");
+            }
+        }
+
+        #[test]
+        fn a_tiered_deployment_cannot_become_search() {
+            assert!(tiered_save_rule("observability", "search", true).is_err());
+            assert_eq!(tiered_save_rule("observability", "search", false), Ok(true));
+        }
+
+        #[test]
+        fn a_tiered_purpose_change_keeps_its_retention() {
+            assert_eq!(
+                tiered_save_rule("observability", "security", true),
+                Ok(false)
+            );
+            assert_eq!(
+                tiered_save_rule("observability", "security", false),
+                Ok(true)
+            );
+            assert_eq!(
+                tiered_save_rule("observability", "observability", false),
+                Ok(false)
+            );
+        }
+
+        #[test]
+        fn apply_default_skips_a_tiered_deployment() {
+            assert_eq!(retention_action_for(true), Some("tiered"));
+            assert_eq!(retention_action_for(false), None);
+        }
+
+        #[test]
+        fn reset_refuses_a_tiered_deployment() {
+            let e = reset_gate_for_tiers(true).unwrap_err();
+            assert!(e.contains("data tiers"), "{e}");
+            assert!(reset_gate_for_tiers(false).is_ok());
+        }
+
+        #[test]
+        fn the_tier_defaults_route_is_in_the_policy_table() {
+            assert!(ROUTES.iter().any(|r| r.path == "/tier_defaults"));
         }
 
         fn recency(timed: u64, recent: u64, newest: Option<&str>) -> crate::recipes::Recency {

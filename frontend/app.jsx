@@ -218,7 +218,7 @@ function App() {
   // ── API-backed handlers ────────────────────────────────────────
   // Toast AND rethrow (same contract as toggleOtelStack): the wizard keeps its
   // submit button disabled until this settles and must re-arm it on failure.
-  async function createCluster({ name, purpose, size, sources, extra, memory, disk, version, snapshot, retentionDays }) {
+  async function createCluster({ name, purpose, size, nodes, sources, extra, memory, disk, version, snapshot, retentionDays, tiers }) {
     const monitors = Object.keys(sources || {}).filter(k => sources[k]).join(",");
     try {
       // Heads-up signal (ADR-031): a node-local/absent default means this create
@@ -228,15 +228,18 @@ function App() {
       try { const ss = await API.storageStatus(); installedLonghorn = !!(ss && ss.needs_longhorn); }
       catch (e) { /* no cluster / pre-auth: plain toast */ }
       const finalName = await API.createCluster({
-        // nodes stays "" — the 3-node count is a backend invariant (ADR-016).
+        // nodes "" = the 3-node default (ADR-016); the hot card sends another
+        // count only when the person sets one (ADR-077 am. 1).
         name: name || "logs", size, purpose,
-        nodes: "", memory: memory || "", disk: disk || "", config: extra || "", monitors,
+        nodes: nodes || "", memory: memory || "", disk: disk || "", config: extra || "", monitors,
         // Create-only: a later save never moves a live deployment's version
         // (ADR-048 rev. 2) nor touches its snapshot slice (ADR-049).
         version: version || "",
         snapshot: snapshot || null,
         // ADR-062: null = the installation default for the purpose.
         retention_days: retentionDays || null,
+        // ADR-077 am. 1: data tiers (create-only); their days are the retention.
+        tiers: tiers || null,
       });
       showToast(installedLonghorn ? tr.storage_installed_toast : tr.created_h);
       go({ name: "deployment", id: finalName, tab: "overview" });

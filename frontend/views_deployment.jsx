@@ -36,6 +36,7 @@ import { AgentCatalogue } from "./views_integration_v2.jsx";
 import { ActivityPanel, ActivityDetails, lockReason, LockNotice } from "./views_activity.jsx";
 import { relAge } from "./views_status.jsx";
 import { Popup } from "./alerts.jsx";
+import { lifecycleWalk } from "./views_create_tiers.jsx";
 
 function fmt(s, ...args) {
   return args.reduce((acc, v, i) => acc.replaceAll(`{${i}}`, v), s || "");
@@ -603,6 +604,11 @@ function RetentionPanel({ d, lang, locked }) {
           )}
           {(st.state === "customized" || (st.otel || []).some(o => o.state === "customized")) &&
             <p className="hint" style={{ marginTop: 10 }}>{t.ret_customized_p}</p>}
+          {st.tiers && (
+            <p className="hint mono" style={{ marginTop: 8 }} data-testid="retention-tiers">
+              {t.ret_tiers_walk.replace("{0}", lifecycleWalk(st.tiers))}
+            </p>
+          )}
           {st.days && <p className="hint" style={{ marginTop: 8 }} data-testid="retention-when">{t.ret_when_p}</p>}
           {st.default_days && (
             <Btn variant="outline" disabled={busy || !!locked} style={{ marginTop: 12 }}
@@ -720,7 +726,8 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
     try {
       await onSave({
         name: d.id, size, purpose: d.purpose,
-        nodes: String(d.node_count || preset.nodes),
+        // The hot pool's own count (ADR-077): `node_count` sums every pool.
+        nodes: String(d.hot_replicas || preset.nodes),
         memory: mem, disk, config: extra,
         monitors: (d.monitors || []).join(","),
       });

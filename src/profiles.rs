@@ -58,11 +58,16 @@ pub(crate) fn log_patterns() -> Vec<String> {
 /// `retention` is the deployment's own value, read off its CR by the caller
 /// (`retention::ANNOTATION`); `stamp` is what velox last wrote
 /// (`retention::STAMP_ANNOTATION`). A policy the user customized is left alone.
+///
+/// `tiers` is the deployment's `tiers::ANNOTATION`, raw (ADR-077 amendment
+/// 1): a deployment created with data tiers gets the tiered lifecycle, and
+/// every new index is placed on the hot tier first.
 pub async fn apply(
     deployment: &Deployment,
     purpose: &str,
     retention: Option<&str>,
     stamp: Option<&str>,
+    tiers: Option<&str>,
 ) -> Result<()> {
     match purpose {
         "search" => {
@@ -74,7 +79,18 @@ pub async fn apply(
             // the fallback for legacy/unlabeled deployments.
             let days = crate::retention::effective_days(purpose, retention)
                 .unwrap_or(crate::retention::BUILTIN_OBSERVABILITY_DAYS);
-            ensure_retention(deployment, days, stamp, false).await?;
+            let lifecycle = lifecycle_of(tiers, days);
+            if tiers.is_some() && !matches!(lifecycle, Lifecycle::Tiered(_)) {
+                tracing::warn!(
+                    "{deployment}: the {} annotation does not parse; applying a flat \
+                     {days}-day retention",
+                    crate::tiers::ANNOTATION
+                );
+            }
+            if matches!(lifecycle, Lifecycle::Tiered(_)) {
+                ensure_hot_placement(deployment).await?;
+            }
+            ensure_retention(deployment, lifecycle, stamp, false).await?;
             if purpose == "security" {
                 ensure_detectors(deployment).await?;
             }
@@ -91,23 +107,250 @@ fn retention_description(age: &str) -> String {
     format!("{DESCRIPTION_PREFIX} ({age}): rotate → snapshot → delete")
 }
 
+/// A tiered policy's description: the same prefix (so it is still velox's),
+/// the total age, and the tiers it walks. One function per tier set rather
+/// than one taking the set, because the unstamped heuristic
+/// (`retention::is_customized`) takes a plain `fn(&str) -> String`.
+fn tiered_description(age: &str) -> String {
+    format!("{DESCRIPTION_PREFIX} ({age}): hot → warm → cold → delete")
+}
+
+fn hot_warm_description(age: &str) -> String {
+    format!("{DESCRIPTION_PREFIX} ({age}): hot → warm → delete")
+}
+
+fn hot_cold_description(age: &str) -> String {
+    format!("{DESCRIPTION_PREFIX} ({age}): hot → cold → delete")
+}
+
+fn tiered_describe(l: &crate::tiers::Lifecycle) -> fn(&str) -> String {
+    match (l.warm, l.cold) {
+        (Some(_), None) => hot_warm_description,
+        (None, Some(_)) => hot_cold_description,
+        _ => tiered_description,
+    }
+}
+
+/// What `velox-retention` should say for one deployment: the flat
+/// `rotate → snapshot → delete` of ADR-062, or a tiered deployment's
+/// `hot → warm → cold → delete` (ADR-077 amendment 1). One policy id either
+/// way, so a deployment is never managed by both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    Flat(u32),
+    Tiered(crate::tiers::Lifecycle),
+}
+
+impl Lifecycle {
+    pub fn policy(&self) -> serde_json::Value {
+        match self {
+            Lifecycle::Flat(days) => retention_policy(&crate::retention::render_age(*days)),
+            Lifecycle::Tiered(l) => tiered_policy(l),
+        }
+    }
+
+    /// The description builder `retention::is_customized` recognizes an
+    /// unstamped velox policy by.
+    pub fn describe(&self) -> fn(&str) -> String {
+        match self {
+            Lifecycle::Flat(_) => retention_description,
+            Lifecycle::Tiered(l) => tiered_describe(l),
+        }
+    }
+}
+
+/// The deployment's lifecycle: tiered when its CR carries a lifecycle that
+/// parses, else the flat `days`.
+pub fn lifecycle_of(tiers: Option<&str>, days: u32) -> Lifecycle {
+    match tiers.and_then(crate::tiers::Lifecycle::parse) {
+        Some(l) => Lifecycle::Tiered(l),
+        None => Lifecycle::Flat(days),
+    }
+}
+
+#[cfg(test)]
 use crate::retention::delete_age;
 pub use crate::retention::RetentionOutcome;
 
-/// Does velox's own live policy already say what it should? Age and the index
-/// patterns — the patterns are derived from the recipe catalog, so a build that
-/// adds a recipe must still reach an unchanged-age policy.
-fn policy_is_current(live: &serde_json::Value, age: &str) -> bool {
+/// Does velox's own live policy already say what it should? Every transition
+/// (state and age, in order) and the index patterns — the patterns are
+/// derived from the recipe catalog, so a build that adds a recipe must still
+/// reach an unchanged-age policy. Comparing the whole walk rather than the
+/// delete age alone is what tells 3/7/14 from 4/6/14 (same total), and flat
+/// from tiered; comparing only these keys is what keeps the fields
+/// OpenSearch adds on a GET (`retry`, `schema_version`, …) from reading as
+/// drift.
+fn policy_is_current(live: &serde_json::Value, want: &serde_json::Value) -> bool {
     let patterns: Option<Vec<&str>> = live["policy"]["ism_template"][0]["index_patterns"]
         .as_array()
         .map(|a| a.iter().filter_map(|p| p.as_str()).collect());
-    delete_age(live) == Some(age)
+    transition_ages(live) == transition_ages(want)
         && patterns.is_some_and(|p| {
             p == log_patterns()
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
         })
+}
+
+/// `(target state, min_index_age)` of every transition, in state order.
+fn transition_ages(doc: &serde_json::Value) -> Vec<(String, String)> {
+    doc["policy"]["states"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["transitions"].as_array())
+        .flatten()
+        .map(|t| {
+            (
+                t["state_name"].as_str().unwrap_or_default().to_string(),
+                t["conditions"]["min_index_age"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The tiered lifecycle (ADR-077 amendment 1). One state per tier present,
+/// each first moving the index's shards to its tier through the `temp` node
+/// attribute the tier's pool advertises:
+///   - **hot**: written and rolled over as in the flat policy. Its
+///     allocation does not wait (`wait_for: false`) — an index is created
+///     where it should already be (the hot template), and a write must never
+///     queue behind a move.
+///   - **the first tier after hot** (warm, or cold when there is no warm):
+///     read-only, merged to one segment (what lets a warm or cold node hold
+///     many times the data per GB of RAM), then backed up — the snapshot the
+///     flat policy takes, moved to the first state in which the index no
+///     longer changes.
+///   - **cold** after warm, when both are present: allocation only.
+///   - **delete** at the total: the user's rule, an index is removed at the
+///     end of the last tier present.
+///
+/// Every transition fires at the cumulative age of the tiers before it.
+fn tiered_policy(l: &crate::tiers::Lifecycle) -> serde_json::Value {
+    let age = crate::retention::render_age;
+    let alloc = |temp: &str| serde_json::json!({ "allocation": { "require": { "temp": temp }, "wait_for": false } });
+    let tiers = l.tiers();
+    let mut states = Vec::with_capacity(tiers.len() + 1);
+    let mut elapsed = 0u32;
+    for (i, (tier, days)) in tiers.iter().enumerate() {
+        elapsed = elapsed.saturating_add(*days);
+        let mut actions = vec![alloc(tier.name())];
+        if i == 0 {
+            actions.push(serde_json::json!({ "rollover": { "min_index_age": ROLLOVER_AGE, "min_primary_shard_size": ROLLOVER_SIZE } }));
+        } else if i == 1 {
+            actions.push(serde_json::json!({ "read_only": {} }));
+            actions.push(serde_json::json!({ "force_merge": { "max_num_segments": 1 } }));
+            actions.push(serde_json::json!({ "snapshot": { "repository": SNAPSHOT_REPO, "snapshot": "{{ctx.index}}" } }));
+        }
+        let next = tiers.get(i + 1).map_or("delete", |(t, _)| t.name());
+        states.push(serde_json::json!({
+            "name": tier.name(),
+            "actions": actions,
+            "transitions": [{ "state_name": next, "conditions": { "min_index_age": age(elapsed) } }]
+        }));
+    }
+    states.push(
+        serde_json::json!({ "name": "delete", "actions": [{ "delete": {} }], "transitions": [] }),
+    );
+    serde_json::json!({
+        "policy": {
+            "description": tiered_describe(l)(&age(l.total())),
+            "default_state": "hot",
+            "states": states,
+            "ism_template": [{ "index_patterns": log_patterns(), "priority": 100 }]
+        }
+    })
+}
+
+/// The legacy template that puts every new index on the hot tier. Legacy on
+/// purpose: legacy templates merge (by `order`) with the other legacy ones
+/// (Data Prepper's), and apply wherever no composable template matches — the
+/// composable ones velox writes are pinned on their own
+/// ([`crate::tiers::pin_hot`]). Order 0, so any template that sets a tier
+/// itself wins.
+const HOT_TEMPLATE: &str = "velox-tier-hot";
+
+fn hot_template() -> serde_json::Value {
+    serde_json::json!({
+        "index_patterns": ["*"],
+        "order": 0,
+        "settings": { "index.routing.allocation.require.temp": "hot" }
+    })
+}
+
+/// From a flat `GET _all/_settings/index.uuid,…require.temp` response: the
+/// indices with no tier requirement, which the shard balancer would spread
+/// over warm and cold nodes (it equalises shard counts, and those nodes are
+/// the emptiest). Dot-prefixed system indices are left to OpenSearch — except
+/// `.ds-*`, a data stream's backing indices, which is where the Mesh's
+/// (Spec 2.0) data lives.
+fn untiered_indices(settings: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = settings
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| !name.starts_with('.') || name.starts_with(".ds-"))
+        .filter(|(_, v)| {
+            v["settings"]["index.routing.allocation.require.temp"]
+                .as_str()
+                .is_none()
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Put a tiered deployment's new and untiered indices on the hot tier: the
+/// catch-all template for indices created from now on, and a sweep of the
+/// ones that exist (created before the template, or by a path that does not
+/// pin). Idempotent. The template is required; the sweep is best-effort per
+/// batch — an index it misses is caught on the next profile apply.
+async fn ensure_hot_placement(deployment: &Deployment) -> Result<()> {
+    let base = os_base(deployment);
+    let c = http()?;
+    let (u, p) = crate::k8s::admin_creds(deployment).await;
+    c.put(format!("{base}/_template/{HOT_TEMPLATE}"))
+        .basic_auth(&u, Some(&p))
+        .json(&hot_template())
+        .send()
+        .await
+        .context("creating the hot-tier template")?
+        .error_for_status()
+        .context("hot-tier template rejected")?;
+
+    let settings: serde_json::Value = match c
+        .get(format!(
+            "{base}/_all/_settings/index.uuid,index.routing.allocation.require.temp?flat_settings=true&expand_wildcards=all"
+        ))
+        .basic_auth(&u, Some(&p))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+    {
+        Ok(r) => r.json().await.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("{deployment}: listing index tiers for the hot sweep: {e:#}");
+            return Ok(());
+        }
+    };
+    for batch in untiered_indices(&settings).chunks(50) {
+        let r = c
+            .put(format!("{base}/{}/_settings", batch.join(",")))
+            .basic_auth(&u, Some(&p))
+            .json(&serde_json::json!({ "index.routing.allocation.require.temp": "hot" }))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status());
+        if let Err(e) = r {
+            tracing::warn!("{deployment}: placing existing indices on the hot tier: {e:#}");
+        }
+    }
+    Ok(())
 }
 
 /// The retention ISM policy document (`hot → snapshot → delete`). Pure so the
@@ -161,14 +404,13 @@ fn retention_policy(age: &str) -> serde_json::Value {
 /// `_seq_no:_primary_term` is stamped on the CR so the next pass can tell.
 pub async fn ensure_retention(
     deployment: &Deployment,
-    days: u32,
+    lifecycle: Lifecycle,
     stamp: Option<&str>,
     force: bool,
 ) -> Result<RetentionOutcome> {
     let base = os_base(deployment);
     let c = http()?;
     let (u, p) = crate::k8s::admin_creds(deployment).await;
-    let age = crate::retention::render_age(days);
 
     // ADR-049: registration moved OUT of here. This function used to
     // best-effort register `SNAPSHOT_REPO` as an `fs` repo, which needed a
@@ -178,7 +420,7 @@ pub async fn ensure_retention(
     // written onto the CR and reconciled by the operator. This policy simply
     // references it: where the user configured one, the snapshot state works;
     // where they did not, the state no-ops exactly as it did before.
-    let policy = retention_policy(&age);
+    let policy = lifecycle.policy();
 
     let url = format!("{base}/_plugins/_ism/policies/{POLICY_ID}");
     let (outcome, written) = crate::retention::apply_once(
@@ -188,11 +430,11 @@ pub async fn ensure_retention(
             url: &url,
             id: POLICY_ID,
             body: &policy,
-            describe: retention_description,
+            describe: lifecycle.describe(),
         },
         stamp,
         force,
-        |live| policy_is_current(live, &age),
+        |live| policy_is_current(live, &policy),
     )
     .await?;
     if outcome == RetentionOutcome::Customized {
@@ -230,13 +472,24 @@ pub async fn ensure_retention(
 
 /// Where the live retention policy stands, for the edit tab: `absent`,
 /// `managed` (velox's own, still as velox wrote it) or `customized`. Read-only.
-pub async fn retention_state(deployment: &Deployment, stamp: Option<&str>) -> Result<&'static str> {
+///
+/// `tiered`: the deployment carries `tiers::ANNOTATION`, so velox's own
+/// policy is the tiered one and is recognized by that description.
+pub async fn retention_state(
+    deployment: &Deployment,
+    stamp: Option<&str>,
+    tiered: bool,
+) -> Result<&'static str> {
     let base = os_base(deployment);
     let c = http()?;
     let (u, p) = crate::k8s::admin_creds(deployment).await;
     let url = format!("{base}/_plugins/_ism/policies/{POLICY_ID}");
-    let (state, _) =
-        crate::retention::live_state(&c, (&u, &p), &url, stamp, retention_description).await?;
+    let describe = if tiered {
+        tiered_description
+    } else {
+        retention_description
+    };
+    let (state, _) = crate::retention::live_state(&c, (&u, &p), &url, stamp, describe).await?;
     Ok(state)
 }
 
@@ -642,12 +895,18 @@ mod tests {
     /// patterns differ — not on every save.
     #[test]
     fn a_current_policy_is_not_rewritten() {
-        assert!(policy_is_current(&live("30d", 1, 1), "30d"));
-        assert!(!policy_is_current(&live("30d", 1, 1), "45d"));
+        assert!(policy_is_current(
+            &live("30d", 1, 1),
+            &retention_policy("30d")
+        ));
+        assert!(!policy_is_current(
+            &live("30d", 1, 1),
+            &retention_policy("45d")
+        ));
         let mut narrower = live("30d", 1, 1);
         narrower["policy"]["ism_template"][0]["index_patterns"] = serde_json::json!(["x-*"]);
         assert!(
-            !policy_is_current(&narrower, "30d"),
+            !policy_is_current(&narrower, &retention_policy("30d")),
             "a new recipe's pattern"
         );
     }
@@ -703,5 +962,251 @@ mod tests {
                 "alias table must keep timestamp→@timestamp"
             );
         }
+    }
+
+    fn tiered(hot: u32, warm: u32, cold: u32) -> serde_json::Value {
+        lc(hot, Some(warm), Some(cold))
+    }
+
+    fn lc(hot: u32, warm: Option<u32>, cold: Option<u32>) -> serde_json::Value {
+        tiered_policy(&crate::tiers::Lifecycle { hot, warm, cold })
+    }
+
+    #[test]
+    fn hot_then_cold_merges_on_entering_cold() {
+        let p = lc(3, None, Some(14));
+        let names: Vec<_> = p["policy"]["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["hot", "cold", "delete"]);
+        let cold = &p["policy"]["states"][1];
+        assert!(cold["actions"].to_string().contains("force_merge"));
+        assert!(cold["actions"].to_string().contains("read_only"));
+        assert!(cold["actions"].to_string().contains("snapshot"));
+        assert_eq!(
+            p["policy"]["states"][0]["transitions"][0]["state_name"],
+            "cold"
+        );
+        assert_eq!(
+            p["policy"]["states"][0]["transitions"][0]["conditions"]["min_index_age"],
+            "3d"
+        );
+        assert_eq!(cold["transitions"][0]["conditions"]["min_index_age"], "17d");
+        assert_eq!(
+            p["policy"]["description"],
+            "VeloxSearch purpose-profile retention (17d): hot → cold → delete"
+        );
+    }
+
+    #[test]
+    fn hot_then_warm_deletes_after_warm() {
+        let p = lc(3, Some(7), None);
+        let warm = &p["policy"]["states"][1];
+        assert_eq!(warm["name"], "warm");
+        assert_eq!(warm["transitions"][0]["state_name"], "delete");
+        assert_eq!(warm["transitions"][0]["conditions"]["min_index_age"], "10d");
+        assert_eq!(p["policy"]["states"].as_array().unwrap().len(), 3);
+    }
+
+    /// The unstamped heuristic must still recognise velox's own policy for
+    /// every tier set, or a lost stamp would freeze a two-tier policy as
+    /// "customized".
+    #[test]
+    fn every_tier_set_describes_its_own_policy() {
+        for l in [
+            crate::tiers::Lifecycle {
+                hot: 3,
+                warm: None,
+                cold: Some(14),
+            },
+            crate::tiers::Lifecycle {
+                hot: 3,
+                warm: Some(7),
+                cold: None,
+            },
+            crate::tiers::Lifecycle::DEFAULT,
+        ] {
+            let t = Lifecycle::Tiered(l);
+            assert!(!crate::retention::is_customized(
+                &t.policy(),
+                None,
+                t.describe()
+            ));
+        }
+    }
+
+    /// A tiered deployment's lifecycle (ADR-077 amendment 1): hot (written,
+    /// rolled over) → warm (read-only, merged, backed up) → cold → delete,
+    /// each tier pinned through the `temp` node attribute.
+    #[test]
+    fn the_tiered_policy_walks_hot_warm_cold_delete() {
+        let p = tiered(3, 7, 14);
+        let states = p["policy"]["states"].as_array().unwrap();
+        let names: Vec<&str> = states.iter().map(|s| s["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["hot", "warm", "cold", "delete"]);
+        assert_eq!(p["policy"]["default_state"], "hot");
+        assert_eq!(
+            transition_ages(&p),
+            [
+                ("warm".to_string(), "3d".to_string()),
+                ("cold".to_string(), "10d".to_string()),
+                ("delete".to_string(), "24d".to_string()),
+            ]
+        );
+        assert_eq!(delete_age(&p), Some("24d"));
+        let alloc = |i: usize| states[i]["actions"][0]["allocation"]["require"]["temp"].clone();
+        assert_eq!(alloc(0), "hot");
+        assert_eq!(alloc(1), "warm");
+        assert_eq!(alloc(2), "cold");
+        assert_eq!(states[0]["actions"][0]["allocation"]["wait_for"], false);
+        assert!(states[0]["actions"][1].get("rollover").is_some());
+        let warm: Vec<String> = states[1]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_object().unwrap().keys().next().unwrap().clone())
+            .collect();
+        assert_eq!(warm, ["allocation", "read_only", "force_merge", "snapshot"]);
+        assert_eq!(
+            states[1]["actions"][2]["force_merge"]["max_num_segments"],
+            1
+        );
+        assert_eq!(
+            states[1]["actions"][3]["snapshot"]["repository"],
+            SNAPSHOT_REPO
+        );
+        assert!(states[3]["actions"][0].get("delete").is_some());
+        assert_eq!(
+            p["policy"]["description"],
+            "VeloxSearch purpose-profile retention (24d): hot → warm → cold → delete"
+        );
+        assert_eq!(
+            p["policy"]["ism_template"][0]["index_patterns"],
+            serde_json::json!(log_patterns())
+        );
+    }
+
+    /// Review focus 5: the same total split differently is a different
+    /// policy, so it must be rewritten.
+    #[test]
+    fn same_total_other_split_is_not_current() {
+        let live = tiered(3, 7, 14);
+        assert!(!policy_is_current(&live, &tiered(4, 6, 14)));
+        assert!(policy_is_current(&live, &tiered(3, 7, 14)));
+        assert!(
+            !policy_is_current(&live, &retention_policy("24d")),
+            "flat ≠ tiered"
+        );
+    }
+
+    /// Review focus 5: what OpenSearch adds on a GET must not read as drift,
+    /// or every pass rewrites the policy.
+    #[test]
+    fn a_live_policy_with_opensearch_additions_is_current() {
+        let mut live = tiered(3, 7, 14);
+        live["_id"] = POLICY_ID.into();
+        live["_seq_no"] = 4.into();
+        live["_primary_term"] = 1.into();
+        live["policy"]["policy_id"] = POLICY_ID.into();
+        live["policy"]["schema_version"] = 21.into();
+        live["policy"]["last_updated_time"] = 1_766_000_000_000_i64.into();
+        for state in live["policy"]["states"].as_array_mut().unwrap() {
+            for action in state["actions"].as_array_mut().unwrap() {
+                action["retry"] =
+                    serde_json::json!({ "count": 3, "backoff": "exponential", "delay": "1m" });
+            }
+        }
+        assert!(policy_is_current(&live, &tiered(3, 7, 14)));
+    }
+
+    /// A tiered policy written before its stamp landed is still velox's own.
+    #[test]
+    fn an_unstamped_tiered_policy_is_recognized_by_its_description() {
+        let l = Lifecycle::Tiered(crate::tiers::Lifecycle::DEFAULT);
+        let live = l.policy();
+        assert!(!crate::retention::is_customized(&live, None, l.describe()));
+        let flat = Lifecycle::Flat(24);
+        assert!(crate::retention::is_customized(
+            &live,
+            None,
+            flat.describe()
+        ));
+    }
+
+    /// Regression guard: an untiered deployment's policy is byte-for-byte
+    /// what it was before tiers existed.
+    #[test]
+    fn a_flat_policy_is_unchanged() {
+        let expected = serde_json::json!({
+            "policy": {
+                "description": "VeloxSearch purpose-profile retention (30d): rotate → snapshot → delete",
+                "default_state": "hot",
+                "states": [
+                    { "name": "hot", "actions": [
+                        { "rollover": { "min_index_age": "1d", "min_primary_shard_size": "25gb" } }
+                    ], "transitions": [
+                        { "state_name": "snapshot", "conditions": { "min_index_age": "1d" } }
+                    ]},
+                    { "name": "snapshot", "actions": [
+                        { "snapshot": { "repository": "velox-snapshots", "snapshot": "{{ctx.index}}" } }
+                    ], "transitions": [
+                        { "state_name": "delete", "conditions": { "min_index_age": "30d" } }
+                    ]},
+                    { "name": "delete", "actions": [{ "delete": {} }], "transitions": [] }
+                ],
+                "ism_template": [{ "index_patterns": log_patterns(), "priority": 100 }]
+            }
+        });
+        assert_eq!(retention_policy("30d"), expected);
+        assert_eq!(Lifecycle::Flat(30).policy(), expected);
+    }
+
+    /// Review focus 4: indices with no tier requirement are the ones the
+    /// balancer would spread onto warm/cold nodes; system indices are left
+    /// to OpenSearch.
+    #[test]
+    fn untiered_indices_lists_only_indices_without_a_temp() {
+        let settings = serde_json::json!({
+            "logs-a": { "settings": { "index.uuid": "u1" } },
+            "logs-b": { "settings": { "index.uuid": "u2", "index.routing.allocation.require.temp": "warm" } },
+            ".kibana_1": { "settings": { "index.uuid": "u3" } },
+            "logs-c": { "settings": { "index.uuid": "u4", "index.routing.allocation.require.temp": "hot" } },
+            ".ds-logs-nginx.access-default-000001": { "settings": { "index.uuid": "u5" } },
+            ".opendistro-job-scheduler-lock": { "settings": { "index.uuid": "u6" } },
+            ".plugins-ml-config": { "settings": { "index.uuid": "u7" } }
+        });
+        // Review finding: a Mesh data stream's backing indices are `.ds-*`;
+        // skipping every leading dot left them where the balancer put them.
+        assert_eq!(
+            untiered_indices(&settings),
+            [".ds-logs-nginx.access-default-000001", "logs-a"]
+        );
+        assert!(untiered_indices(&serde_json::json!({})).is_empty());
+    }
+
+    /// The catch-all legacy template: every new index that no composable
+    /// template claims starts on the hot tier.
+    #[test]
+    fn the_hot_template_catches_every_new_index() {
+        let t = hot_template();
+        assert_eq!(t["index_patterns"], serde_json::json!(["*"]));
+        assert_eq!(t["order"], 0);
+        assert_eq!(
+            t["settings"]["index.routing.allocation.require.temp"],
+            "hot"
+        );
+    }
+
+    #[test]
+    fn the_lifecycle_comes_from_the_tiers_annotation() {
+        assert_eq!(
+            lifecycle_of(Some("hot=3d,warm=7d,cold=14d"), 30),
+            Lifecycle::Tiered(crate::tiers::Lifecycle::DEFAULT)
+        );
+        assert_eq!(lifecycle_of(None, 30), Lifecycle::Flat(30));
+        assert_eq!(lifecycle_of(Some("nonsense"), 30), Lifecycle::Flat(30));
     }
 }

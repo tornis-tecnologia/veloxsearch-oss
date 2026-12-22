@@ -65,10 +65,9 @@ with sync_playwright() as p:
     page.fill('input[name="name"]', "journeytest")  # step 1: name (+ default purpose)
     page.locator('[data-testid="wizard-next"]').click()  # -> size
     page.wait_for_timeout(300)
-    # The 4-step wizard has NO default size: the next button stays disabled
-    # until a sizing preset card is picked (ADR-016 — presets come from the
-    # backend). Pick the second card (medium), i18n-proof via aria-pressed.
-    page.locator('button.purpose:not([aria-pressed="true"])').nth(0).click()  # small — the only preset a 16Gi fixture fits
+    # The size step is tier cards (ADR-077 am. 1): the hot card's size select
+    # holds the backend's presets. Pick small — the only one a 16Gi fixture fits.
+    page.select_option('[data-testid="tier-hot-size"]', "small")
     page.wait_for_timeout(300)
     page.locator('[data-testid="wizard-next"]').click()  # -> backup (skipped)
     page.wait_for_timeout(300)

@@ -38,6 +38,8 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 
+use crate::tiers;
+
 /// The pools a deployment can have. The variant order is the render order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PoolKind {
@@ -81,6 +83,42 @@ impl PoolKind {
     }
 }
 
+/// The `additionalConfig` key a tier pool advertises its tier under: the
+/// operator writes it into `opensearch.yml`, so the node carries the custom
+/// attribute `temp` that allocation filters and ISM `allocation` match.
+pub const TEMP_ATTR: &str = "node.attr.temp";
+
+/// One tier's size in a create: nodes, memory (request = limit), disk, and
+/// the CPU `(request, limit)` — `None` derives it from the memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierSize {
+    pub nodes: u32,
+    pub memory: String,
+    pub disk: String,
+    pub cpu: Option<(String, String)>,
+}
+
+/// A new tiered deployment's tiers: hot always, warm and cold each optional
+/// (a tiered deployment has at least one of them — `api::parse_tiers` checks
+/// that before a set is built).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierSet {
+    pub hot: TierSize,
+    pub warm: Option<TierSize>,
+    pub cold: Option<TierSize>,
+}
+
+impl TierSet {
+    /// Every OpenSearch node of the set (the masters rule counts these).
+    pub fn nodes(&self) -> u32 {
+        [Some(&self.hot), self.warm.as_ref(), self.cold.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|t| t.nodes)
+            .sum()
+    }
+}
+
 /// The roles of the one pool every deployment before ADR-077 has, in the order
 /// it has always rendered them.
 pub const LEGACY_ROLES: [&str; 3] = ["cluster_manager", "data", "ingest"];
@@ -97,6 +135,11 @@ pub struct Pool {
     pub cpu_request: String,
     pub cpu_limit: String,
     pub roles: Vec<String>,
+    /// The data tier its nodes advertise (`additionalConfig.node.attr.temp`,
+    /// ADR-077 amendment 1): what ISM allocation and the hot-placement
+    /// template require. `None` for an untiered pool, which then renders no
+    /// `additionalConfig` at all — the pre-tier bytes.
+    pub temp: Option<String>,
     /// The pool as read off the CR, and the model's reading of it — `None`
     /// for a pool this console is creating. What lets a save put back
     /// everything the model does not name (scheduling, extra resources, a
@@ -115,6 +158,7 @@ impl PartialEq for Pool {
             &self.cpu_request,
             &self.cpu_limit,
             &self.roles,
+            &self.temp,
         ) == (
             o.kind,
             o.replicas,
@@ -123,6 +167,7 @@ impl PartialEq for Pool {
             &o.cpu_request,
             &o.cpu_limit,
             &o.roles,
+            &o.temp,
         )
     }
 }
@@ -131,6 +176,8 @@ impl Eq for Pool {}
 
 impl Pool {
     /// A pool this console is creating: nothing read off a CR to carry.
+    // One argument per field the model names; a builder would only rename them.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         kind: PoolKind,
         replicas: u32,
@@ -139,6 +186,7 @@ impl Pool {
         cpu_request: &str,
         cpu_limit: &str,
         roles: Vec<String>,
+        temp: Option<&str>,
     ) -> Pool {
         Pool {
             kind,
@@ -148,6 +196,7 @@ impl Pool {
             cpu_request: cpu_request.to_string(),
             cpu_limit: cpu_limit.to_string(),
             roles,
+            temp: temp.map(String::from),
             read: None,
         }
     }
@@ -191,6 +240,9 @@ impl Pool {
                 out.insert("replicas".into(), json!(self.replicas));
                 out.insert("diskSize".into(), json!(self.disk));
                 out.insert("roles".into(), json!(self.roles));
+                if let Some(t) = &self.temp {
+                    set(&mut out, &["additionalConfig", TEMP_ATTR], json!(t));
+                }
                 for (side, cpu) in [("requests", &self.cpu_request), ("limits", &self.cpu_limit)] {
                     set(&mut out, &["resources", side, "memory"], json!(self.memory));
                     set(&mut out, &["resources", side, "cpu"], json!(cpu));
@@ -212,6 +264,16 @@ impl Pool {
         }
         if self.roles != was.roles {
             out.insert("roles".into(), json!(self.roles));
+        }
+        if self.temp != was.temp {
+            match &self.temp {
+                Some(t) => set(&mut out, &["additionalConfig", TEMP_ATTR], json!(t)),
+                None => {
+                    if let Some(Value::Object(ac)) = out.get_mut("additionalConfig") {
+                        ac.remove(TEMP_ATTR);
+                    }
+                }
+            }
         }
         if self.memory != was.memory {
             // An edited memory is one number again (ADR-035).
@@ -271,6 +333,11 @@ impl Pool {
             cpu_request: s("/resources/requests/cpu"),
             cpu_limit: s("/resources/limits/cpu"),
             roles,
+            temp: v
+                .pointer("/additionalConfig")
+                .and_then(|ac| ac.get(TEMP_ATTR))
+                .and_then(Value::as_str)
+                .map(String::from),
             read: None,
         }
         .remembering(v)
@@ -303,6 +370,22 @@ fn set(obj: &mut Map<String, Value>, path: &[&str], value: Value) {
     cur.insert(last.to_string(), value);
 }
 
+/// The 3 dedicated cluster managers of ADR-077 decision 6, fixed at create
+/// until PR4 makes them editable.
+fn masters_pool() -> Pool {
+    let (req, lim) = tiers::cpu_for(PoolKind::Masters, tiers::MASTER_MEMORY).unwrap_or_default();
+    Pool::new(
+        PoolKind::Masters,
+        tiers::DEDICATED_MASTERS,
+        tiers::MASTER_DISK,
+        tiers::MASTER_MEMORY,
+        &req,
+        &lim,
+        vec!["cluster_manager".to_string()],
+        None,
+    )
+}
+
 /// Every pool of one deployment. Invariant: exactly one [`PoolKind::Hot`],
 /// no component twice, kept in [`PoolKind::ALL`] order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,8 +412,86 @@ impl Topology {
                 cpu_request,
                 cpu_limit,
                 LEGACY_ROLES.map(String::from).to_vec(),
+                None,
             )],
         }
+    }
+
+    /// A new hot-only deployment. Up to [`tiers::MASTERS_ABOVE`] nodes it is
+    /// exactly [`Topology::legacy`] — the pre-tier bytes. Above that, the
+    /// masters rule (ADR-077 decision 6) holds here too: the `nodes` pool
+    /// keeps `data` and `ingest`, 3 dedicated `masters` take the cluster
+    /// manager role, and no pool advertises a tier.
+    pub fn untiered(
+        replicas: u32,
+        disk: &str,
+        memory: &str,
+        cpu_request: &str,
+        cpu_limit: &str,
+    ) -> Topology {
+        if !tiers::needs_dedicated_masters(replicas) {
+            return Topology::legacy(replicas, disk, memory, cpu_request, cpu_limit);
+        }
+        Topology {
+            pools: vec![
+                Pool::new(
+                    PoolKind::Hot,
+                    replicas,
+                    disk,
+                    memory,
+                    cpu_request,
+                    cpu_limit,
+                    vec!["data".to_string(), "ingest".to_string()],
+                    None,
+                ),
+                masters_pool(),
+            ],
+        }
+    }
+
+    /// A new tiered deployment (ADR-077 amendment 1): `nodes` is the hot tier,
+    /// `warm` and/or `cold` its colder pools, each advertising its tier as
+    /// `node.attr.temp`. Above [`tiers::MASTERS_ABOVE`] OpenSearch nodes the
+    /// cluster managers move to 3 dedicated `masters` (decision 6) and the
+    /// data pools stop being master-eligible; at 5 or fewer they stay on
+    /// `nodes`. A tier's CPU, when not given, follows its memory
+    /// ([`tiers::cpu_for`]).
+    pub fn tiered(set: &TierSet) -> Topology {
+        let masters = tiers::needs_dedicated_masters(set.nodes());
+        let roles = |r: &[&str]| r.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let hot_roles = if masters {
+            roles(&["data", "ingest"])
+        } else {
+            roles(&["cluster_manager", "data", "ingest"])
+        };
+        let tier_pool = |t: tiers::Tier, size: &TierSize, r: Vec<String>| {
+            let (req, lim) = size
+                .cpu
+                .clone()
+                .or_else(|| tiers::cpu_for(t.kind(), &size.memory))
+                .unwrap_or_default();
+            Pool::new(
+                t.kind(),
+                size.nodes,
+                &size.disk,
+                &size.memory,
+                &req,
+                &lim,
+                r,
+                Some(t.name()),
+            )
+        };
+        let mut pools = vec![tier_pool(tiers::Tier::Hot, &set.hot, hot_roles)];
+        if let Some(warm) = &set.warm {
+            pools.push(tier_pool(tiers::Tier::Warm, warm, roles(&["data"])));
+        }
+        if let Some(cold) = &set.cold {
+            pools.push(tier_pool(tiers::Tier::Cold, cold, roles(&["data"])));
+        }
+        if masters {
+            pools.push(masters_pool());
+        }
+        Topology { pools }
     }
 
     /// The topology a CR carries. `Ok(None)` when it has no pools at all (a
@@ -372,22 +533,26 @@ impl Topology {
     }
 
     /// The save path: the form edits the hot pool's size, nothing else. Its
-    /// roles stay as read (a day-2 master change moves them, not a save), and
-    /// every other pool is carried untouched.
+    /// roles and tier stay as read (a day-2 master change moves them, not a
+    /// save), and every other pool is carried untouched. `cpu: None` keeps the
+    /// CPU as read too: a tiered hot pool's CPU came from its memory at create,
+    /// and the form's size preset (all it knows) would otherwise rewrite it —
+    /// a rolling restart nobody asked for.
     pub fn with_hot(
         mut self,
         replicas: u32,
         disk: &str,
         memory: &str,
-        cpu_request: &str,
-        cpu_limit: &str,
+        cpu: Option<(&str, &str)>,
     ) -> Topology {
         let hot = self.hot_mut();
         hot.replicas = replicas;
         hot.disk = disk.to_string();
         hot.memory = memory.to_string();
-        hot.cpu_request = cpu_request.to_string();
-        hot.cpu_limit = cpu_limit.to_string();
+        if let Some((request, limit)) = cpu {
+            hot.cpu_request = request.to_string();
+            hot.cpu_limit = limit.to_string();
+        }
         self
     }
 
@@ -489,6 +654,7 @@ mod tests {
             "500m",
             "1",
             roles.iter().map(|r| r.to_string()).collect(),
+            None,
         )
     }
 
@@ -516,7 +682,7 @@ mod tests {
         let saved = Topology::from_cr(&cr(json!([hot[0], ml])))
             .unwrap()
             .unwrap()
-            .with_hot(5, "20Gi", "4Gi", "1", "2")
+            .with_hot(5, "20Gi", "4Gi", Some(("1", "2")))
             .render(&longhorn());
         assert_eq!(saved[1], ml);
     }
@@ -541,7 +707,7 @@ mod tests {
         let saved = Topology::from_cr(&cr(json!([hot])))
             .unwrap()
             .unwrap()
-            .with_hot(3, "10Gi", "4Gi", "500m", "1")
+            .with_hot(3, "10Gi", "4Gi", Some(("500m", "1")))
             .render(&longhorn());
         let p = &saved[0];
         assert!(p.get("jvm").is_none(), "{p}");
@@ -653,7 +819,7 @@ mod tests {
         ])))
         .unwrap()
         .unwrap();
-        let saved = read.with_hot(5, "40Gi", "4Gi", "1", "2");
+        let saved = read.with_hot(5, "40Gi", "4Gi", Some(("1", "2")));
         let hot = saved.hot();
         assert_eq!(
             (hot.replicas, hot.disk.as_str(), hot.memory.as_str()),
@@ -759,5 +925,166 @@ mod tests {
             ]
         );
         assert!(spec_pools(&json!({})).is_empty());
+    }
+
+    fn tier(nodes: u32, memory: &str, disk: &str) -> TierSize {
+        TierSize {
+            nodes,
+            memory: memory.into(),
+            disk: disk.into(),
+            cpu: None,
+        }
+    }
+
+    fn size(nodes: u32) -> TierSize {
+        tier(nodes, "2Gi", "32Gi")
+    }
+
+    fn default_tiers() -> Topology {
+        Topology::tiered(&TierSet {
+            hot: tier(3, "2Gi", "32Gi"),
+            warm: Some(tier(2, "2Gi", "256Gi")),
+            cold: Some(tier(2, "2Gi", "1024Gi")),
+        })
+    }
+
+    #[test]
+    fn hot_and_cold_at_five_nodes_keep_cluster_manager_on_hot() {
+        let t = Topology::tiered(&TierSet {
+            hot: size(3),
+            warm: None,
+            cold: Some(size(2)),
+        });
+        let kinds: Vec<_> = t.pools().iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [PoolKind::Hot, PoolKind::Cold]);
+        assert!(t.hot().roles.contains(&"cluster_manager".to_string()));
+        assert_eq!(t.hot().temp.as_deref(), Some("hot"));
+        assert_eq!(t.pools()[1].temp.as_deref(), Some("cold"));
+    }
+
+    #[test]
+    fn hot_and_cold_above_five_get_masters() {
+        let t = Topology::tiered(&TierSet {
+            hot: size(4),
+            warm: None,
+            cold: Some(size(2)),
+        });
+        assert!(t.pools().iter().any(|p| p.kind == PoolKind::Masters));
+        assert!(!t.hot().roles.contains(&"cluster_manager".to_string()));
+    }
+
+    #[test]
+    fn a_small_hot_only_create_is_the_legacy_topology() {
+        for n in 3..=5 {
+            assert_eq!(
+                Topology::untiered(n, "5Gi", "2Gi", "500m", "1").render(&json!({})),
+                Topology::legacy(n, "5Gi", "2Gi", "500m", "1").render(&json!({}))
+            );
+        }
+    }
+
+    #[test]
+    fn a_hot_only_create_above_five_gets_masters_and_no_tier() {
+        let t = Topology::untiered(6, "5Gi", "2Gi", "500m", "1");
+        assert_eq!(t.pools().len(), 2);
+        assert_eq!(t.hot().roles, ["data", "ingest"]);
+        assert_eq!(t.hot().temp, None);
+        assert_eq!(t.hot().replicas, 6);
+        assert_eq!(t.pools()[1].kind, PoolKind::Masters);
+        let pools = t.render(&longhorn());
+        assert!(pools[0].get("additionalConfig").is_none());
+        assert_eq!(pools[1]["roles"], json!(["cluster_manager"]));
+    }
+
+    #[test]
+    fn tiered_default_has_three_tiers_and_dedicated_masters() {
+        let pools = default_tiers().render(&longhorn());
+        let comps: Vec<&str> = pools
+            .iter()
+            .map(|p| p["component"].as_str().unwrap())
+            .collect();
+        assert_eq!(comps, ["nodes", "warm", "cold", "masters"]);
+        let (hot, warm, cold, masters) = (&pools[0], &pools[1], &pools[2], &pools[3]);
+        assert_eq!(hot["roles"], json!(["data", "ingest"]));
+        assert_eq!(hot["additionalConfig"]["node.attr.temp"], "hot");
+        assert_eq!(hot["resources"]["requests"]["cpu"], "500m");
+        assert_eq!(hot["resources"]["limits"]["cpu"], "1");
+        assert_eq!(hot["replicas"], 3);
+        assert_eq!(warm["roles"], json!(["data"]));
+        assert_eq!(warm["additionalConfig"]["node.attr.temp"], "warm");
+        assert_eq!(warm["diskSize"], "256Gi");
+        assert_eq!(cold["roles"], json!(["data"]));
+        assert_eq!(cold["additionalConfig"]["node.attr.temp"], "cold");
+        assert_eq!(masters["replicas"], 3);
+        assert_eq!(masters["roles"], json!(["cluster_manager"]));
+        assert_eq!(masters["resources"]["requests"]["memory"], "2Gi");
+        assert_eq!(masters["resources"]["limits"]["memory"], "2Gi");
+        assert_eq!(masters["diskSize"], "5Gi");
+        assert!(masters.get("additionalConfig").is_none());
+        for p in &pools {
+            assert!(p.get("jvm").is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_tier_cpu_given_at_create_is_used_and_its_limit_doubled_by_the_caller() {
+        let mut hot = tier(3, "8Gi", "128Gi");
+        hot.cpu = Some(("3".into(), "6".into()));
+        let pools = Topology::tiered(&TierSet {
+            hot,
+            warm: Some(tier(2, "2Gi", "64Gi")),
+            cold: Some(tier(2, "2Gi", "64Gi")),
+        })
+        .render(&longhorn());
+        assert_eq!(pools[0]["resources"]["requests"]["cpu"], "3");
+        assert_eq!(pools[0]["resources"]["limits"]["cpu"], "6");
+        // Derived from memory when not given: warm 2Gi / 8 → floor 500m.
+        assert_eq!(pools[1]["resources"]["requests"]["cpu"], "500m");
+    }
+
+    #[test]
+    fn five_nodes_keep_cluster_manager_on_hot() {
+        let pools = Topology::tiered(&TierSet {
+            hot: tier(3, "2Gi", "32Gi"),
+            warm: Some(tier(1, "2Gi", "64Gi")),
+            cold: Some(tier(1, "2Gi", "64Gi")),
+        })
+        .render(&longhorn());
+        let comps: Vec<&str> = pools
+            .iter()
+            .map(|p| p["component"].as_str().unwrap())
+            .collect();
+        assert_eq!(comps, ["nodes", "warm", "cold"]);
+        assert_eq!(
+            pools[0]["roles"],
+            json!(["cluster_manager", "data", "ingest"])
+        );
+    }
+
+    #[test]
+    fn a_tiered_cr_reads_back_equal() {
+        let t = default_tiers();
+        let read = Topology::from_cr(&cr(json!(t.render(&longhorn()))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, t);
+        assert_eq!(read.pools()[1].temp.as_deref(), Some("warm"));
+    }
+
+    #[test]
+    fn a_save_keeps_a_tiered_hot_pools_cpu_and_temp() {
+        let rendered = default_tiers().render(&longhorn());
+        let saved = Topology::from_cr(&cr(json!(rendered)))
+            .unwrap()
+            .unwrap()
+            .with_hot(3, "32Gi", "2Gi", None)
+            .render(&longhorn());
+        assert_eq!(saved, rendered);
+    }
+
+    #[test]
+    fn an_untiered_pool_never_gets_an_additional_config() {
+        let pools = Topology::legacy(3, "10Gi", "2Gi", "500m", "1").render(&longhorn());
+        assert!(pools[0].get("additionalConfig").is_none());
     }
 }

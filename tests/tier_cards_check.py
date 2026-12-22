@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Tornis Desenvolvimento
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Tier cards on the create wizard's size step (ADR-077 amendment 1).
+
+Drives the wizard and inspects the `create_cluster` request body. The request
+is intercepted and answered with a fake name, so NOTHING is created: the check
+is safe against any console, and it asserts exactly what the server would be
+asked for.
+
+  - the default path (Next on every step) sends today's body, byte for byte:
+    nodes "", tiers null, size "small" — observability and search alike;
+  - search shows the hot card only (no add buttons);
+  - adding warm shows its days and hot's, and the first step's retention
+    becomes the lifecycle total, disabled;
+  - adding cold then removing warm sends cold alone, with no warm days;
+  - a hot-only deployment with 6 nodes shows the dedicated masters and sends
+    nodes "6";
+  - the warm size ladder's 8 GiB rung sends 8Gi memory and 1024Gi disk (1:128).
+
+Usage: tier_cards_check.py <base_url> <user> <pw>
+       VELOX_SESSION_COOKIE=<value> tier_cards_check.py <base_url>
+The second form reuses an existing console session instead of typing a
+password (a local test loop that must not handle the real one).
+"""
+import json
+import os
+import re
+import sys
+
+from playwright.sync_api import sync_playwright
+
+base = sys.argv[1].rstrip("/")
+user = sys.argv[2] if len(sys.argv) > 2 else None
+pw = sys.argv[3] if len(sys.argv) > 3 else None
+cookie = os.environ.get("VELOX_SESSION_COOKIE")
+if not cookie and not (user and pw):
+    sys.exit(__doc__)
+
+bodies = []
+failures = []
+
+
+def fail(name, msg):
+    failures.append(f"{name}: {msg}")
+    print(f"FAIL {name}: {msg}")
+
+
+def ok(name):
+    print(f"ok   {name}")
+
+
+def tid(page, t):
+    return page.locator(f'[data-testid="{t}"]')
+
+
+def open_wizard(page, name="tcheck"):
+    page.goto(f"{base}/deployments/new", wait_until="domcontentloaded")
+    page.wait_for_selector('input[name="name"]', timeout=30000)
+    page.fill('input[name="name"]', name)
+
+
+def next_step(page):
+    tid(page, "wizard-next").click()
+    page.wait_for_timeout(250)
+
+
+def submit(page):
+    """Walk to the review step and create; return the intercepted body."""
+    while tid(page, "create-submit").count() == 0:
+        next_step(page)
+    n = len(bodies)
+    tid(page, "create-submit").click()
+    for _ in range(50):
+        if len(bodies) > n:
+            return bodies[-1]
+        page.wait_for_timeout(100)
+    raise AssertionError("no create_cluster request was sent")
+
+
+def default_path(page, purpose):
+    open_wizard(page)
+    tid(page, f"purpose-{purpose}").click()
+    body = submit(page)
+    name = f"default_path[{purpose}]"
+    if body.get("nodes") != "" or body.get("tiers") is not None or body.get("size") != "small":
+        return fail(name, f"body changed: nodes={body.get('nodes')!r} tiers={body.get('tiers')!r} size={body.get('size')!r}")
+    ok(name)
+
+
+def search_has_no_tiers(page):
+    open_wizard(page)
+    tid(page, "purpose-search").click()
+    next_step(page)
+    if tid(page, "tier-card-hot").count() != 1:
+        return fail("search_has_no_tiers", "no hot card")
+    if tid(page, "tier-add-warm").count() or tid(page, "tier-add-cold").count():
+        return fail("search_has_no_tiers", "search offers warm/cold")
+    ok("search_has_no_tiers")
+
+
+def adding_warm(page):
+    open_wizard(page)
+    next_step(page)
+    if not tid(page, "tier-card-hot").is_visible():
+        return fail("adding_warm", "tier-card-hot not visible")
+    if tid(page, "tier-days-hot").count():
+        return fail("adding_warm", "hot days shown before any tier is added")
+    tid(page, "tier-add-warm").click()
+    if not (tid(page, "tier-days-warm").is_visible() and tid(page, "tier-days-hot").is_visible()):
+        return fail("adding_warm", "days not shown after adding warm")
+    tid(page, "wizard-back").click()
+    ret = tid(page, "create-retention")
+    if not ret.is_disabled() or ret.input_value() != "10":
+        return fail("adding_warm", f"retention not the lifecycle total: {ret.input_value()!r}, disabled={ret.is_disabled()}")
+    ok("adding_warm")
+
+
+def cold_without_warm(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-add-warm").click()
+    tid(page, "tier-days-warm").fill("9")
+    tid(page, "tier-add-cold").click()
+    tid(page, "tier-remove-warm").click()
+    body = submit(page)
+    tiers = body.get("tiers") or {}
+    if tiers.get("warm") is not None:
+        return fail("cold_without_warm", f"warm still sent: {tiers.get('warm')}")
+    if tiers.get("days") != {"hot": 3, "cold": 14}:
+        return fail("cold_without_warm", f"days {tiers.get('days')}")
+    if (tiers.get("cold") or {}).get("nodes") != 2:
+        return fail("cold_without_warm", f"cold {tiers.get('cold')}")
+    if body.get("retention_days") is not None:
+        return fail("cold_without_warm", f"retention_days sent with tiers: {body.get('retention_days')}")
+    ok("cold_without_warm")
+
+
+def hot_only_masters(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-per-zone").fill("6")
+    if not tid(page, "tier-masters").is_visible():
+        return fail("hot_only_masters", "no masters line at 6 hot nodes")
+    body = submit(page)
+    if body.get("nodes") != "6" or body.get("tiers") is not None:
+        return fail("hot_only_masters", f"nodes={body.get('nodes')!r} tiers={body.get('tiers')!r}")
+    ok("hot_only_masters")
+
+
+def warm_ladder(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-add-warm").click()
+    tid(page, "tier-warm-size").select_option("8Gi")
+    body = submit(page)
+    warm = (body.get("tiers") or {}).get("warm") or {}
+    if warm.get("memory") != "8Gi" or warm.get("disk") != "1024Gi":
+        return fail("warm_ladder", f"warm {warm}")
+    ok("warm_ladder")
+
+
+def stale_hot_cpu(page):
+    """A CPU typed in hot's Custom size must not ride along after a preset is
+    picked again (review finding)."""
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-add-warm").click()
+    tid(page, "tier-hot-size").select_option("custom")
+    tid(page, "tier-hot-cpu").fill("100m")
+    tid(page, "tier-hot-size").select_option("small")
+    if tid(page, "wizard-next").is_disabled():
+        return fail("stale_hot_cpu", "a hidden custom CPU still blocks Next")
+    body = submit(page)
+    hot = (body.get("tiers") or {}).get("hot") or {}
+    if hot.get("cpu") is not None:
+        return fail("stale_hot_cpu", f"hidden custom CPU sent: {hot.get('cpu')!r}")
+    ok("stale_hot_cpu")
+
+
+def tiered_preset_cpu_total(page):
+    """Tiered, the server derives hot's CPU from memory (3Gi -> 750m request,
+    1500m limit): the medium card must total 4.5 vCPU for 3 nodes, not the
+    untiered preset's 6 (review finding)."""
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-size").select_option("medium")
+    tid(page, "tier-add-cold").click()
+    text = tid(page, "tier-hot-total").inner_text()
+    if not re.search(r"4[.,]5 vCPU", text):
+        return fail("tiered_preset_cpu_total", f"hot total {text!r}")
+    ok("tiered_preset_cpu_total")
+
+
+with sync_playwright() as p:
+    b = p.chromium.launch()
+    ctx = b.new_context(ignore_https_errors=True)
+    # The alert tray floats over the wizard's buttons on a busy dev cluster.
+    ctx.add_init_script(
+        "document.addEventListener('DOMContentLoaded',()=>{const s=document.createElement('style');"
+        "s.textContent='[data-testid=alert-tray]{display:none!important}';document.head.appendChild(s);});")
+    if cookie:
+        ctx.add_cookies([{"name": "velox_session", "value": cookie, "url": base}])
+    page = ctx.new_page()
+
+    def intercept(route):
+        bodies.append(json.loads(route.request.post_data or "{}"))
+        route.fulfill(status=200, content_type="application/json", body='"tcheck-fake"')
+
+    page.route("**/api/create_cluster", intercept)
+    # The fake deployment does not exist: keep the SPA on the wizard.
+    page.route("**/deployments/tcheck-fake/**", lambda r: r.abort())
+
+    if not cookie:
+        page.goto(base, wait_until="domcontentloaded")
+        page.wait_for_selector('input[name="username"]', timeout=20000)
+        page.fill('input[name="username"]', user)
+        page.fill('input[name="password"]', pw)
+        page.click('button[type="submit"]')
+    page.goto(base, wait_until="domcontentloaded")
+    page.wait_for_selector('[data-testid="nav-deployments"]', timeout=60000)
+
+    for check in (
+        lambda: default_path(page, "observability"),
+        lambda: default_path(page, "search"),
+        lambda: search_has_no_tiers(page),
+        lambda: adding_warm(page),
+        lambda: cold_without_warm(page),
+        lambda: hot_only_masters(page),
+        lambda: warm_ladder(page),
+        lambda: stale_hot_cpu(page),
+        lambda: tiered_preset_cpu_total(page),
+    ):
+        try:
+            check()
+        except Exception as e:  # a missing hook is a failure, not a crash
+            fail("check", str(e).splitlines()[0])
+    b.close()
+
+if failures:
+    print(f"{len(failures)} failure(s)")
+    sys.exit(1)
+print("PASS")

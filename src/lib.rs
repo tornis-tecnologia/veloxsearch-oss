@@ -164,6 +164,12 @@ pub mod provisioning;
 #[cfg(feature = "ssr")]
 pub mod topology;
 
+// ADR-077 amendment 1: the hot/warm/cold tier rules — lifecycle days, RAM:disk
+// ratios, CPU from memory, the dedicated-masters rule. Pure; `topology` builds
+// the pools from them and `profiles` the tiered ISM policy.
+#[cfg(feature = "ssr")]
+pub mod tiers;
+
 // ADR-048 rev. 2: the hourly upstream version check that turns into the
 // "Upgrade v3.8.0" tag on a deployment. Suggestion only — the pre-flight and
 // the catalog rules are unchanged.

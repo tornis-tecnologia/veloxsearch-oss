@@ -431,43 +431,50 @@ async fn ensure_metrics_index(deployment: &Deployment) -> Result<()> {
             .await;
     }
 
-    // (2) Per-deployment index template — idempotent PUT.
+    // (2) Per-deployment index template — idempotent PUT. On a tiered
+    // deployment it pins its indices to the hot tier (ADR-077 amendment 1):
+    // a composable template shadows the catch-all hot one, and a series that
+    // rolls over daily would otherwise land on the emptiest warm/cold node.
+    let mut template = json!({
+        "index_patterns": [format!("{alias}-*")],
+        "template": {
+            "settings": {
+                // A health series is disposable; no replicas keeps it cheap.
+                "index.number_of_replicas": 0,
+                "plugins.index_state_management.rollover_alias": alias,
+            },
+            "mappings": { "properties": {
+                "@timestamp": { "type": "date", "format": "epoch_millis" },
+                "cpu_percent": { "type": "float" },
+                "heap_percent": { "type": "float" },
+                "disk_used_bytes": { "type": "long" },
+                "docs": { "type": "long" },
+                "index_total": { "type": "long" },
+                // ADR-060 decision 7 — additive: a template applies at the
+                // next rollover, so older backing indices simply lack these.
+                "query_total": { "type": "long" },
+                "gc_old_millis": { "type": "long" },
+                "gc_young_millis": { "type": "long" },
+                // `stall` marks an ADR-060 stall-episode document; samples
+                // carry no `kind`, which is how every sample reader
+                // excludes episodes.
+                "kind": { "type": "keyword" },
+                "stage": { "type": "keyword" },
+                "component": { "type": "keyword" },
+                "component_status": { "type": "keyword" },
+                "recovery_stage": { "type": "keyword" },
+                "recovery_index_class": { "type": "keyword" },
+                "recovery_secs": { "type": "long" },
+                "remediation": { "type": "keyword" },
+            }},
+        },
+    });
+    if crate::k8s::is_tiered(deployment).await {
+        crate::tiers::pin_hot(&mut template);
+    }
     c.put(format!("{base}/_index_template/velox-metrics-{deployment}"))
         .basic_auth(&u, Some(&p))
-        .json(&json!({
-            "index_patterns": [format!("{alias}-*")],
-            "template": {
-                "settings": {
-                    // A health series is disposable; no replicas keeps it cheap.
-                    "index.number_of_replicas": 0,
-                    "plugins.index_state_management.rollover_alias": alias,
-                },
-                "mappings": { "properties": {
-                    "@timestamp": { "type": "date", "format": "epoch_millis" },
-                    "cpu_percent": { "type": "float" },
-                    "heap_percent": { "type": "float" },
-                    "disk_used_bytes": { "type": "long" },
-                    "docs": { "type": "long" },
-                    "index_total": { "type": "long" },
-                    // ADR-060 decision 7 — additive: a template applies at the
-                    // next rollover, so older backing indices simply lack these.
-                    "query_total": { "type": "long" },
-                    "gc_old_millis": { "type": "long" },
-                    "gc_young_millis": { "type": "long" },
-                    // `stall` marks an ADR-060 stall-episode document; samples
-                    // carry no `kind`, which is how every sample reader
-                    // excludes episodes.
-                    "kind": { "type": "keyword" },
-                    "stage": { "type": "keyword" },
-                    "component": { "type": "keyword" },
-                    "component_status": { "type": "keyword" },
-                    "recovery_stage": { "type": "keyword" },
-                    "recovery_index_class": { "type": "keyword" },
-                    "recovery_secs": { "type": "long" },
-                    "remediation": { "type": "keyword" },
-                }},
-            },
-        }))
+        .json(&template)
         .send()
         .await
         .context("installing metrics index template")?

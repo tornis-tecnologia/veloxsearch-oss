@@ -4,8 +4,11 @@
    Create view — guided 4-step wizard with a summary that is always visible.
 
      1 Básico    name, OpenSearch version, purpose, retention
-     2 Tamanho   three comparable columns, "N fit in your cluster", the
-                 capacity after creating, and the risks of THIS choice
+     2 Tamanho   tier cards (ADR-077 amendment 1 — views_create_tiers.jsx):
+                 hot always, with its size, node count and "N fit in your
+                 cluster"; warm and cold added on demand for observability and
+                 security; the capacity after creating, and the risks of THIS
+                 choice
      3 Backup    optional (ADR-049)
      4 Revisão   confirmation only — nothing new is decided here
 
@@ -17,9 +20,14 @@
    ============================================================ */
 import React, { useState, useEffect, useRef } from "react";
 import { STR, SIZES, sizeMeta } from "./i18n.jsx";
-import { Icon, Field, Btn, Copyable, Banner, Confirm, PageHeader, fmtQty, fmtInt, fmtGib } from "./ui.jsx";
+import { Icon, Field, Btn, Copyable, Banner, Confirm, PageHeader, fmtQty, fmtInt } from "./ui.jsx";
 import { SnapshotStep } from "./views_snapshot.jsx";
 import { API } from "./api.jsx";
+import {
+  HotCard, TierCard, MastersLine, LifecycleLine, TIER_DEFAULTS_FALLBACK, CUSTOM,
+  initialTiers, isTiered, hasMasters, tierErrors, tierNodes, tierTotals, tierDaysTotal,
+  tiersPayload, tierLines, lifecycleWalk,
+} from "./views_create_tiers.jsx";
 
 const PURPOSES = ["observability", "security", "search"];
 const OTHER_VERSION = "__other__";
@@ -41,15 +49,6 @@ const BUILTIN_RETENTION = { observability_days: 30, security_days: 90 };
 function defaultDays(purpose, defaults) {
   if (purpose === "search") return null;
   return purpose === "security" ? defaults.security_days : defaults.observability_days;
-}
-
-const GiB = 1024 ** 3;
-// "2Gi" / "1536m" → bytes, for the capacity-after-create math.
-function qtyBytes(q) {
-  const m = String(q || "").trim().match(/^([\d.]+)\s*(Gi|Mi|Ki|Ti|G|M|K|T|g|m|k)?$/);
-  if (!m) return 0;
-  const mult = { Gi: GiB, g: GiB, G: GiB, Mi: 1024 ** 2, m: 1024 ** 2, M: 1024 ** 2, Ki: 1024, k: 1024, K: 1024, Ti: 1024 ** 4, T: 1024 ** 4, "": 1 }[m[2] || ""];
-  return parseFloat(m[1]) * mult;
 }
 
 function PurposeCard({ p, selected, lang, onSelect, retention }) {
@@ -74,33 +73,6 @@ function PurposeCard({ p, selected, lang, onSelect, retention }) {
           <div className="v">{v}</div>
         </div>
       ))}
-    </button>
-  );
-}
-
-// One size as a column of the same rows, so the three compare at a glance.
-function SizeCard({ k, v, selected, fit, lang, t, onSelect }) {
-  const memB = qtyBytes(v.mem), diskB = qtyBytes(v.disk);
-  // "Cabem <b>5</b> no seu cluster": the count is the thing to read.
-  let fitNode = null;
-  if (fit) {
-    if (fit.count <= 0) fitNode = t.wiz_fit_none;
-    else if (fit.count === 1) fitNode = t.wiz_fit_one;
-    else { const [a, b] = t.wiz_fit.split("{0}"); fitNode = <>{a}<b>{fit.count}</b>{b}</>; }
-  }
-  return (
-    <button type="button" className="purpose size-card" aria-pressed={selected} onClick={() => onSelect(k)} data-testid={`size-${k}`}>
-      <span className="check"><Icon name="check" size={12} /></span>
-      <div className="ph"><span className="picon"><Icon name="server" size={16} /></span>{t[`size_${k}`] || v.label}</div>
-      {fitNode && <div className={`fit${fit.count <= 0 ? " none" : ""}`}>{fitNode}</div>}
-      <dl>
-        <dt>{t.wiz_mem_node}</dt><dd>{fmtQty(v.mem, lang)}</dd>
-        <dt>{t.wiz_heap}</dt><dd>{fmtQty(v.heap, lang)}</dd>
-        <dt>{t.wiz_disk_node}</dt><dd>{fmtQty(v.disk, lang)}</dd>
-        <dt>{t.wiz_total_mem}</dt><dd>{fmtGib(memB * v.nodes / GiB, lang)}</dd>
-        <dt>{t.wiz_total_disk}</dt><dd>{fmtGib(diskB * v.nodes / GiB, lang)}</dd>
-      </dl>
-      <div className="for">{t[`wiz_for_${k}`] || ""}</div>
     </button>
   );
 }
@@ -130,6 +102,10 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const [retention, setRetention] = useState(BUILTIN_RETENTION);
   const [retOverride, setRetOverride] = useState("");
   const [cancelAsk, setCancelAsk] = useState(false);
+  const [hotNodes, setHotNodes] = useState("3");
+  const [hotCpu, setHotCpu] = useState("");
+  const [tierDefaults, setTierDefaults] = useState(TIER_DEFAULTS_FALLBACK);
+  const [tiers, setTiers] = useState(() => initialTiers(TIER_DEFAULTS_FALLBACK));
 
   // Host-cluster honesty (#26/#32): both warnings are SILENT when hostNodes
   // is empty (capacity unknown).
@@ -151,6 +127,14 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
         list.forEach((p) => { m[p.name] = p; });
         setSizes(m);
       })
+      .catch(() => {});
+    return () => { live = false; };
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    API.tierDefaults()
+      .then((d) => { if (live && d && Array.isArray(d.tiers) && d.tiers.length === 3) setTierDefaults(d); })
       .catch(() => {});
     return () => { live = false; };
   }, []);
@@ -207,8 +191,39 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const effDefault = defaultDays(purpose, retention);
   const retTrim = retOverride.trim();
   const retErr = retTrim && !(/^\d+$/.test(retTrim) && +retTrim >= 1 && +retTrim <= 3650) ? t.ret_days_err : "";
-  const retDays = purpose === "search" ? null : (retTrim && !retErr ? +retTrim : effDefault);
-  const valid = name.trim().length > 0 && !nameErr && !retErr
+  // The hot card's state, as the tier helpers read it. `memory`/`disk` are
+  // the custom fields as typed (the preset's when not custom).
+  const hot = {
+    size: advanced ? CUSTOM : size, preset: size, nodes: hotNodes,
+    memory: advanced ? customMem : sz.mem, disk: advanced ? customDisk : sz.disk,
+    // The CPU field lives in Custom only: a preset never carries one, so a
+    // value typed there and left behind can neither be sent nor block Next.
+    cpu: advanced ? hotCpu : "", extra, heap: customHeap || sz.heap,
+  };
+  const onHot = (patch) => {
+    if ("size" in patch) {
+      if (patch.size === CUSTOM) {
+        if (!customMem) { setCustomMem(sz.mem); setCustomDisk(sz.disk); }
+        setAdvanced(true);
+      } else { setSize(patch.size); setAdvanced(false); setHotCpu(""); }
+    }
+    if ("nodes" in patch) setHotNodes(patch.nodes);
+    if ("memory" in patch) setCustomMem(patch.memory);
+    if ("disk" in patch) setCustomDisk(patch.disk);
+    if ("cpu" in patch) setHotCpu(patch.cpu);
+    if ("extra" in patch) setExtra(patch.extra);
+  };
+  // Data tiers (ADR-077 am. 1): hot alone is untiered; with warm or cold
+  // added, their lifecycle IS the retention. Search never has tiers.
+  const tiered = purpose !== "search" && isTiered(tiers);
+  const active = tiered ? tiers : { ...tiers, warm: null, cold: null };
+  const tierErr = tierErrors(active, hot, tierDefaults, t);
+  const tiersInvalid = Object.keys(tierErr).length > 0;
+  const masters = hasMasters(active, hot, tierDefaults);
+  const retDays = purpose === "search" ? null
+    : tiered ? tierDaysTotal(tiers)
+    : (retTrim && !retErr ? +retTrim : effDefault);
+  const valid = name.trim().length > 0 && !nameErr && (tiered || !retErr)
     && (version !== OTHER_VERSION || !!chosenVersion);
 
   const willInstallStorage = !!(storage && storage.needs_longhorn && !storage.durable);
@@ -218,9 +233,9 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   // same totals the Capacity screen reads (requested when metrics are off).
   const memNode = advanced ? customMem.trim() || sz.mem : sz.mem;
   const diskNode = advanced ? customDisk.trim() || sz.disk : sz.disk;
-  const nodes = sz.nodes || 3;
-  const addMem = qtyBytes(memNode) * nodes;
-  const addDisk = qtyBytes(diskNode) * nodes;
+  const hotCalc = { ...hot, memory: memNode, disk: diskNode };
+  const nodes = tierNodes(active, hot);
+  const { mem: addMem, disk: addDisk } = tierTotals(active, hotCalc, tierDefaults);
   const capRow = (res, add, total) => {
     if (!res || !total) return null;
     const used = res.used != null && capacity && capacity.metrics_available ? res.used : (res.requested ?? res.used ?? 0);
@@ -240,11 +255,14 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
     try {
       await onCreate({
         name: name.trim() || "logs", purpose, size, sources, version: chosenVersion,
+        // "" = the 3-node default, so the default path sends what it always did.
+        nodes: tiered || hotNodes.trim() === "3" ? "" : hotNodes.trim(),
         extra: advanced ? extra : "",
         memory: advanced ? customMem.trim() : "",
         disk: advanced ? customDisk.trim() : "",
         snapshot,
-        retentionDays: purpose !== "search" && retTrim && !retErr ? +retTrim : null,
+        retentionDays: !tiered && purpose !== "search" && retTrim && !retErr ? +retTrim : null,
+        tiers: tiered ? tiersPayload(tiers, hot) : null,
       });
     } catch (e) {
       submitted.current = false;
@@ -255,7 +273,13 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
 
   const dirty = name.trim() || step > 0;
   const purposeLabel = STR[lang]["p_" + (purpose === "observability" ? "obs" : purpose === "security" ? "sec" : "search") + "_t"];
-  const sizeLabel = advanced ? t.size_custom : (t[`size_${size}`] || sz.label);
+  const sizeLabel = tiered ? t.tiers_label : advanced ? t.size_custom : (t[`size_${size}`] || sz.label);
+  const poolLines = tierLines(active, hotCalc, tierDefaults, lang);
+  const tierPods = poolLines.reduce((n, l) => n + (parseInt(l.nodes, 10) || 0), 0);
+  const sizeFacts = tiered || masters
+    ? `${tierPods} ${t.nodes}`
+    : `${fmtQty(memNode, lang)} · ${fmtQty(diskNode, lang)}`;
+  const poolName = (key) => key === "masters" ? t.tier_masters_short : t[`tier_${key}`];
 
   const summary = (
     <div className="card pad summary" data-testid="wizard-summary">
@@ -265,7 +289,7 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
         <dt>{t.review_purpose}</dt><dd className="sans">{purposeLabel}</dd>
         <dt>{t.version_label}</dt><dd>{chosenVersion || "—"}</dd>
         {purpose !== "search" && <><dt>{t.ret_label}</dt><dd>{retDays ? fmt(t.ret_days_value, retDays) : "—"}</dd></>}
-        <dt>{t.review_size}</dt><dd className="sans">{sizeLabel} · <span className="mono">{fmtQty(memNode, lang)} · {fmtQty(diskNode, lang)}</span>{step !== 1 && <button type="button" className="edit" onClick={() => setStep(1)}>{t.wiz_edit}</button>}</dd>
+        <dt>{t.review_size}</dt><dd className="sans">{sizeLabel} · <span className="mono">{sizeFacts}</span>{step !== 1 && <button type="button" className="edit" onClick={() => setStep(1)}>{t.wiz_edit}</button>}</dd>
         <dt>{t.review_backup}</dt><dd className="sans">{snapshot ? (snapshot.bucket || t.wiz_backup_on) : t.wiz_backup_off}{step !== 2 && <button type="button" className="edit" onClick={() => setStep(2)}>{t.wiz_edit}</button>}</dd>
       </dl>
       {(capMem || capDisk) && (
@@ -338,15 +362,16 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
               <div className="purpose-grid">
                 {PURPOSES.map(p => (
                   <PurposeCard key={p} p={p} selected={purpose === p} lang={lang} retention={retention}
-                    onSelect={(np) => { setPurpose(np); setRetOverride(""); }} />
+                    onSelect={(np) => { setPurpose(np); setRetOverride(""); if (np === "search") setTiers(initialTiers(tierDefaults)); }} />
                 ))}
               </div>
               {purpose !== "search" && (
                 <div style={{ marginTop: 16, maxWidth: 360 }}>
-                  <Field label={t.ret_label} htmlFor="create-retention" error={retErr}
-                    hint={fmt(t.ret_wizard_hint, effDefault)}>
-                    <input id="create-retention" className={`input${retErr ? " invalid" : ""}`} inputMode="numeric"
-                      data-testid="create-retention" placeholder={String(effDefault)} value={retOverride}
+                  <Field label={t.ret_label} htmlFor="create-retention" error={tiered ? "" : retErr}
+                    hint={tiered ? fmt(t.ret_set_by_tiers, retDays) : fmt(t.ret_wizard_hint, effDefault)}>
+                    <input id="create-retention" className={`input${!tiered && retErr ? " invalid" : ""}`} inputMode="numeric"
+                      data-testid="create-retention" placeholder={String(effDefault)}
+                      value={tiered ? String(retDays) : retOverride} disabled={tiered}
                       onChange={e => setRetOverride(e.target.value)} />
                   </Field>
                 </div>
@@ -359,41 +384,16 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
             <div className="view-enter">
               <h2 className="sub-title">{t.wiz_size_q}</h2>
               <p className="hint" style={{ marginBottom: 16 }}>{t.wiz_size_p}</p>
-              {!advanced && (
-                <div className="purpose-grid">
-                  {Object.entries(sizes).map(([k, v]) => (
-                    <SizeCard key={k} k={k} v={v} selected={size === k} fit={fitFor(k)} lang={lang} t={t} onSelect={setSize} />
-                  ))}
-                </div>
-              )}
-              <button type="button" className="btn-link" style={{ marginTop: 12 }} data-testid="size-advanced" onClick={() => setAdvanced(a => {
-                const next = !a;
-                if (next && !customMem) { setCustomMem(sz.mem); setCustomDisk(sz.disk); }
-                return next;
-              })}>
-                <Icon name={advanced ? "chevD" : "chevR"} size={13} />
-                {advanced ? t.wiz_custom_close : t.wiz_custom}
-              </button>
-              {advanced && (
-                <div className="view-enter" style={{ marginTop: 14, display: "grid", gap: 14, gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))" }}>
-                  <Field label={t.node_mem} tip={t.node_mem_hint} htmlFor="create-mem">
-                    <input id="create-mem" className="input mono" value={customMem} onChange={e => setCustomMem(e.target.value)} />
-                  </Field>
-                  <Field label={t.disk} htmlFor="create-disk">
-                    <input id="create-disk" className="input mono" value={customDisk} onChange={e => setCustomDisk(e.target.value)} />
-                  </Field>
-                  <div style={{ gridColumn: "1 / -1", display: "flex", gap: 24, flexWrap: "wrap" }}>
-                    <div className="fact">{t.jvm}: <b>{fmtQty(customHeap || sz.heap, lang)}</b></div>
-                    <div className="fact">{t.node_count}: <b>{sz.nodes}</b></div>
-                  </div>
-                  <div style={{ gridColumn: "1 / -1" }}>
-                    <Field label={t.extra} hint={t.extra_hint} htmlFor="create-extra">
-                      <textarea id="create-extra" className="textarea mono" value={extra} onChange={e => setExtra(e.target.value)}
-                        placeholder={"indices.query.bool.max_clause_count: 2048"} />
-                    </Field>
-                  </div>
-                </div>
-              )}
+              <div className="section-title">{t.tier_section}</div>
+              <div className="tier-cards">
+                <HotCard hot={hot} onHot={onHot} presets={sizes} fit={fitFor(size)} tiers={tiers} onTiers={setTiers}
+                  tiered={tiered} defaults={tierDefaults} errors={tierErr} lang={lang} />
+                {purpose !== "search" && ["warm", "cold"].map(tier => (
+                  <TierCard key={tier} tier={tier} tiers={tiers} onChange={setTiers} defaults={tierDefaults} errors={tierErr} lang={lang} />
+                ))}
+              </div>
+              {masters && <MastersLine defaults={tierDefaults} lang={lang} />}
+              {tiered && <LifecycleLine tiers={tiers} errors={tierErr} lang={lang} />}
               {/* The risks of THIS choice, where the choice is made. */}
               <div style={{ marginTop: 18 }}>
                 {singleCopy && (
@@ -425,7 +425,21 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
                   <span className="v" data-testid="review-retention">{retDays ? fmt(t.ret_days_value, retDays) : t.ret_forever}</span>
                 </div>
                 <div className="kvrow"><span className="k">{t.version_label}</span><span className="v">{chosenVersion || "—"}</span></div>
-                <div className="kvrow"><span className="k">{t.review_size}</span><span className="v sans">{sizeLabel} · <span className="mono">{nodes} {t.nodes} · {fmtQty(memNode, lang)} · {fmtQty(diskNode, lang)}</span></span></div>
+                {tiered || masters ? (
+                  <>
+                    <div className="kvrow"><span className="k">{t.review_size}</span><span className="v sans">{sizeLabel} · <span className="mono">{tierPods} {t.nodes}</span></span></div>
+                    <div className="kvrow" data-testid={tiered ? "review-tiers" : "review-pools"}><span className="k">{tiered ? t.tiers_label : t.tier_pools}</span>
+                      <span className="v mono" style={{ textAlign: "right" }}>
+                        {poolLines.map(l => (
+                          <div key={l.key}>{poolName(l.key)} · {l.nodes}× {l.memory} · {l.disk}</div>
+                        ))}
+                        {tiered && <div>{fmt(t.ret_tiers_walk, lifecycleWalk(tiers.days))}</div>}
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="kvrow"><span className="k">{t.review_size}</span><span className="v sans">{sizeLabel} · <span className="mono">{nodes} {t.nodes} · {fmtQty(memNode, lang)} · {fmtQty(diskNode, lang)}</span></span></div>
+                )}
                 <div className="kvrow">
                   <span className="k">{t.review_sources}</span>
                   <span className="v sans">
@@ -493,9 +507,9 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
               {step === 0 ? t.cancel : t.back}
             </Btn>
             {step < lastStep
-              ? <Btn variant="primary" iconR="chevR" data-testid="wizard-next" disabled={step === 0 && !valid} onClick={() => setStep(s => s + 1)}>{t.next}</Btn>
+              ? <Btn variant="primary" iconR="chevR" data-testid="wizard-next" disabled={(step === 0 && !valid) || (step === 1 && tiersInvalid)} onClick={() => setStep(s => s + 1)}>{t.next}</Btn>
               : <Btn variant="primary" icon={submitting ? undefined : "spark"} data-testid="create-submit"
-                  aria-busy={submitting} disabled={!valid || submitting || missingPkgs.length > 0} onClick={finish}>
+                  aria-busy={submitting} disabled={!valid || tiersInvalid || submitting || missingPkgs.length > 0} onClick={finish}>
                   {submitting && <span className="btn-spinner" aria-hidden="true" />}
                   {submitting ? t.create_submitting : t.create_btn}
                 </Btn>}

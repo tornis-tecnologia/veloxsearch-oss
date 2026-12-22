@@ -763,7 +763,7 @@ fn quantity_check(field: &str, v: &str) -> Result<u64> {
 /// up AND down are supported — syntax first (`quantity_check`), then the
 /// delegated-heap bounds (`MIN`/`MAX_NODE_MEM_MIB`). Presets pass trivially;
 /// this protects the custom-size and day-2 memory paths.
-fn memory_check(mem: &str) -> Result<()> {
+pub(crate) fn memory_check(mem: &str) -> Result<()> {
     let mib = quantity_check("memory", mem)?;
     if mib < MIN_NODE_MEM_MIB {
         bail!(
@@ -836,7 +836,7 @@ fn node_persistence(longhorn_sc: bool) -> serde_json::Value {
 
 /// Parse a Kubernetes memory quantity ("4Gi" / "512Mi" / "2G" / "1000M" /
 /// plain bytes) into MiB. Returns None when unparseable.
-fn parse_mem_mib(s: &str) -> Option<u64> {
+pub(crate) fn parse_mem_mib(s: &str) -> Option<u64> {
     let s = s.trim();
     let (num, to_bytes): (&str, f64) = if let Some(n) = s.strip_suffix("Gi") {
         (n, 1024.0 * 1024.0 * 1024.0)
@@ -933,6 +933,11 @@ pub struct CreateOverrides {
     /// keeps whatever the CR already carries, so an unrelated save never
     /// moves it.
     pub retention: Option<(u32, crate::retention::Source)>,
+    /// A NEW deployment's data tiers (ADR-077 amendment 1): hot plus the warm
+    /// and/or cold it adds, and the lifecycle, already checked by
+    /// `api::parse_tiers`. Read only when the CR does not exist yet; a save
+    /// carries `None` and the tiers stay exactly as the CR holds them.
+    pub tiers: Option<(crate::topology::TierSet, crate::tiers::Lifecycle)>,
 }
 
 /// The versions to write for a deployment: whatever the CR already carries, or
@@ -1066,6 +1071,16 @@ pub async fn create_cluster(
     // was already bounds-checked by the day-2 guards above; preset values are
     // in range by construction (asserted in tests).
     let mem = ov.memory.unwrap_or_else(|| s.mem.to_string());
+    // A tiered deployment's hot pool keeps its tier rules on a save too
+    // (ADR-077 amendment 1): the edit form does not know them.
+    let tiered_save = existing.is_some()
+        && existing
+            .as_ref()
+            .and_then(|o| o.metadata.annotations.as_ref())
+            .is_some_and(|a| a.contains_key(crate::tiers::ANNOTATION));
+    if tiered_save {
+        crate::tiers::hot_save_check(replicas, &mem, &disk).map_err(anyhow::Error::msg)?;
+    }
 
     // ADR-048 invariant 1 — NO implicit version change, ever. This function is
     // also the save path for an existing deployment (`POST /api/save_cluster`),
@@ -1161,6 +1176,28 @@ pub async fn create_cluster(
         }
     }
 
+    // ADR-077 amendment 1: a new tiered deployment stamps its lifecycle, and
+    // the lifecycle's total IS its retention (an override: the installation
+    // default must never flatten it). Every later apply carries the tiers key
+    // like the retention keys above — omitting it would prune it, and the
+    // deployment would quietly read as untiered.
+    let new_tiers = if existing.is_none() { ov.tiers } else { None };
+    match &new_tiers {
+        Some((_, lifecycle)) => {
+            for (key, value) in tier_annotations(lifecycle) {
+                annotations.insert(key.to_string(), serde_json::Value::String(value));
+            }
+        }
+        None => {
+            if let Some(v) = carried(crate::tiers::ANNOTATION) {
+                annotations.insert(
+                    crate::tiers::ANNOTATION.to_string(),
+                    serde_json::Value::String(v),
+                );
+            }
+        }
+    }
+
     // Ownership is stamped at creation, in the same apply as the spec, so a CR
     // can never exist without an owner: `Scope::owns` reads exactly this label
     // back, and `list_clusters` selects on it.
@@ -1171,9 +1208,30 @@ pub async fn create_cluster(
     // ADR-077: the form sizes the hot pool; every other pool the CR holds is
     // restated as read. A new deployment (or a CR with no pools yet) gets the
     // one-pool legacy topology, exactly what it rendered before.
-    let topology = match existing_topology {
-        Some(t) => t.with_hot(replicas, &disk, &mem, s.cpu_req, s.cpu_lim),
-        None => crate::topology::Topology::legacy(replicas, &disk, &mem, s.cpu_req, s.cpu_lim),
+    // A tiered deployment's hot pool keeps the CPU it was created with (from
+    // its memory, ADR-077 amendment 1): the size preset is all the form knows,
+    // and restating it would restart every hot node on a no-change save.
+    // A memory change re-derives it from the new memory instead.
+    let keep_cpu = carried(crate::tiers::ANNOTATION).is_some();
+    let topology = match (existing_topology, &new_tiers) {
+        (Some(t), _) => {
+            let tier_cpu = keep_cpu
+                .then(|| crate::tiers::hot_cpu_on_save(&t.hot().memory, &mem))
+                .flatten();
+            let cpu = match (&tier_cpu, keep_cpu) {
+                (Some((r, l)), _) => Some((r.as_str(), l.as_str())),
+                (None, true) => None,
+                (None, false) => Some((s.cpu_req, s.cpu_lim)),
+            };
+            t.with_hot(replicas, &disk, &mem, cpu)
+        }
+        (None, Some((set, _))) => crate::topology::Topology::tiered(set),
+        // A hot-only create: the legacy pool up to 5 nodes, dedicated masters
+        // above (ADR-077 decision 6). A save never gets here, so an existing
+        // deployment never gains masters this way.
+        (None, None) => {
+            crate::topology::Topology::untiered(replicas, &disk, &mem, s.cpu_req, s.cpu_lim)
+        }
     };
     let mut spec = cluster_spec(
         name,
@@ -6126,6 +6184,10 @@ pub struct RetentionOnCr {
     pub otel_stack: bool,
     /// `retention::OTEL_STAMP_ANNOTATION`, raw.
     pub otel_stamps: Option<String>,
+    /// `tiers::ANNOTATION`, raw: present on a deployment created with data
+    /// tiers (ADR-077 amendment 1), whose lifecycle replaces the flat
+    /// retention.
+    pub tiers: Option<String>,
 }
 
 fn retention_from(
@@ -6145,7 +6207,25 @@ fn retention_from(
         otel_stamps: annotations
             .get(crate::retention::OTEL_STAMP_ANNOTATION)
             .cloned(),
+        tiers: annotations.get(crate::tiers::ANNOTATION).cloned(),
     }
+}
+
+/// The annotations a new tiered deployment is created with: the lifecycle,
+/// and its total as the retention, stamped as an override (ADR-062: "apply
+/// the default to existing deployments" then leaves it alone).
+fn tier_annotations(lifecycle: &crate::tiers::Lifecycle) -> [(&'static str, String); 3] {
+    [
+        (crate::tiers::ANNOTATION, lifecycle.render()),
+        (
+            crate::retention::ANNOTATION,
+            crate::retention::render_age(lifecycle.total()),
+        ),
+        (
+            crate::retention::SOURCE_ANNOTATION,
+            crate::retention::Source::Override.as_str().to_string(),
+        ),
+    ]
 }
 
 /// Read a deployment's retention annotations and purpose off its CR.
@@ -6159,6 +6239,18 @@ pub async fn retention_of(dep: &Deployment) -> Result<RetentionOnCr> {
         &obj.metadata.labels.unwrap_or_default(),
         &obj.metadata.annotations.unwrap_or_default(),
     ))
+}
+
+/// Whether the deployment was created with data tiers (ADR-077 amendment 1),
+/// for the writers of composable index templates, which must pin their
+/// indices to the hot tier themselves ([`crate::tiers::pin_hot`]). A failed
+/// read answers "not tiered": the template is then written unpinned, and the
+/// next profile apply's hot sweep moves its indices.
+pub async fn is_tiered(dep: &Deployment) -> bool {
+    retention_of(dep)
+        .await
+        .map(|r| r.tiers.is_some())
+        .unwrap_or(false)
 }
 
 /// Write the ADR-062 annotations — `Some` values only, as a JSON merge patch
@@ -6428,6 +6520,7 @@ async fn run_deferred_provisioning(dep: Deployment, mut snapshot: Option<Snapsho
                         purpose,
                         state.retention.value.as_deref(),
                         state.retention.stamp.as_deref(),
+                        state.retention.tiers.as_deref(),
                     )
                     .await
                 }
@@ -6729,9 +6822,14 @@ pub async fn upgrade_cluster(
                     // The upgrade must not change what the deployment IS:
                     // re-assert the purpose profile rather than regenerate it.
                     let r = retention_of(&n).await.unwrap_or_default();
-                    if let Err(e) =
-                        crate::profiles::apply(&n, &purpose, r.value.as_deref(), r.stamp.as_deref())
-                            .await
+                    if let Err(e) = crate::profiles::apply(
+                        &n,
+                        &purpose,
+                        r.value.as_deref(),
+                        r.stamp.as_deref(),
+                        r.tiers.as_deref(),
+                    )
+                    .await
                     {
                         tracing::error!("re-asserting profile '{purpose}' on {n}: {e:#}");
                     }
@@ -8208,7 +8306,7 @@ mod tests {
         let topology = crate::topology::Topology::from_cr(&cr)
             .unwrap()
             .unwrap()
-            .with_hot(4, "30Gi", "4Gi", "500m", "2");
+            .with_hot(4, "30Gi", "4Gi", Some(("500m", "2")));
         let spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
@@ -8271,7 +8369,7 @@ mod tests {
         let topology = crate::topology::Topology::from_cr(&cr)
             .unwrap()
             .unwrap()
-            .with_hot(3, "30Gi", "4Gi", "500m", "2");
+            .with_hot(3, "30Gi", "4Gi", Some(("500m", "2")));
         let mut spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
@@ -10999,5 +11097,45 @@ mod tests {
         // A pass that decides not to arm writes nothing.
         assert!(claim_remediation(log, "ns/c", |_| None::<()>).is_none());
         assert!(log.lock().unwrap().get("ns/c").is_none());
+    }
+
+    #[test]
+    fn a_tiered_create_stamps_lifecycle_and_retention() {
+        let a: std::collections::BTreeMap<_, _> =
+            tier_annotations(&crate::tiers::Lifecycle::DEFAULT)
+                .into_iter()
+                .collect();
+        assert_eq!(a["veloxsearch.ai/tiers"], "hot=3d,warm=7d,cold=14d");
+        assert_eq!(a["veloxsearch.ai/retention"], "24d");
+        assert_eq!(a["veloxsearch.ai/retention-source"], "override");
+    }
+
+    #[test]
+    fn a_hot_and_cold_create_stamps_only_its_tiers() {
+        let a: std::collections::BTreeMap<_, _> = tier_annotations(&crate::tiers::Lifecycle {
+            hot: 3,
+            warm: None,
+            cold: Some(14),
+        })
+        .into_iter()
+        .collect();
+        assert_eq!(a["veloxsearch.ai/tiers"], "hot=3d,cold=14d");
+        assert_eq!(a["veloxsearch.ai/retention"], "17d");
+        assert_eq!(a["veloxsearch.ai/retention-source"], "override");
+    }
+
+    #[test]
+    fn retention_from_reads_the_tier_annotation() {
+        let labels = BTreeMap::new();
+        let mut annotations = BTreeMap::new();
+        assert_eq!(retention_from(&labels, &annotations).tiers, None);
+        annotations.insert(
+            crate::tiers::ANNOTATION.to_string(),
+            "hot=3d,warm=7d,cold=14d".to_string(),
+        );
+        assert_eq!(
+            retention_from(&labels, &annotations).tiers.as_deref(),
+            Some("hot=3d,warm=7d,cold=14d")
+        );
     }
 }
