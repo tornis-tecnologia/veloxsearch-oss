@@ -807,6 +807,9 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
   const dashChanged = (String(dashEdit.memory || "").trim() !== "" && qtyBytes(dashEdit.memory) !== qtyBytes(d.dashboards_memory))
     || (String(dashEdit.replicas || "").trim() !== "" && toInt(dashEdit.replicas) !== dashReplicasRead);
   const dedTouched = DEDICATED.some(k => ded[k] !== undefined);
+  // A removed pool's nodes stop and their data goes (deployed models with
+  // an ML pool): the confirm names it, like the pools a CPU change restarts.
+  const removed = DEDICATED.filter(k => ded[k] === null && readOf(k));
   // The fit (ADR-077 amendments 3 and 4): the pods this save starts — the
   // pools whose CPU or (hot) memory changes, the dedicated pools added or
   // resized, every replica, and Dashboards when its CPU, memory or replicas
@@ -1040,6 +1043,11 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
         {cpuChanged.length > 0 && (
           <p className="hint" data-testid="confirm-restart-pools">
             {t.cfg_cpu_restart.replace("{0}", cpuChanged.map(p => poolLabel(p.name)).join(", "))}
+          </p>
+        )}
+        {removed.length > 0 && (
+          <p className="hint" data-testid="confirm-remove-pools">
+            {t.cfg_remove_confirm.replace("{0}", removed.map(poolLabel).join(", "))}
           </p>
         )}
       </Confirm>
