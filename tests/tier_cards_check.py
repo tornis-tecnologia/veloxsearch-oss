@@ -238,10 +238,14 @@ def cpu_floor_and_ceiling(page):
     if not tid(page, "wizard-next").is_disabled():
         return fail("cpu_floor_and_ceiling", "400m does not block Next")
     tid(page, "tier-hot-cpu").fill("9")
+    # The ceiling is known once `cluster_capacity` answers (the mock fetches
+    # the real one first, ~1s on a busy cluster): wait for it, not a fixed beat.
+    try:
+        tid(page, "cpu-err-ceiling").first.wait_for(timeout=15000)
+    except Exception:
+        return fail("cpu_floor_and_ceiling", "no ceiling message")
     if not tid(page, "wizard-next").is_disabled():
         return fail("cpu_floor_and_ceiling", "9 vCPU on an 8 vCPU server does not block Next")
-    if tid(page, "cpu-err-ceiling").count() == 0:
-        return fail("cpu_floor_and_ceiling", "no ceiling message")
     ok("cpu_floor_and_ceiling")
 
 
