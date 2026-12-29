@@ -49,6 +49,12 @@ function fmt(s, ...args) {
 // Per-node percentages, derived in one place so the row meters and the
 // emphasis threshold can never disagree.
 function heapPct(n) { return n.heapTotal ? (n.heapUsed / n.heapTotal) * 100 : 0; }
+// A pool's name in the UI (ADR-077): the tiers, the dedicated pools, Dashboards.
+function poolLabelOf(t, n) {
+  return n === "nodes" ? t.tier_hot : n === "dashboards" ? "Dashboards"
+    : n === "masters" ? t.tier_masters_short : n === "ml" ? t.dedicated_ml : n === "coord" ? t.dedicated_coord
+    : (t[`tier_${n}`] || n);
+}
 function nodeDiskPct(n) { return n.diskTotal ? (n.diskUsed / n.diskTotal) * 100 : 0; }
 
 // The size name in the user's language; a custom size keeps what the CR says.
@@ -324,6 +330,8 @@ function SingleCopyBanner({ d, lang, hostNodes, onTab }) {
 function OverviewTab({ d, lang, onToast, hostNodes, onTab }) {
   const t = STR[lang];
   const [nodes, setNodes] = useState([]);
+  // Dashboards' pods: not OpenSearch nodes, listed beside them (ADR-077 am. 4).
+  const [dash, setDash] = useState([]);
   const [totals, setTotals] = useState({ docs: 0, dataBytes: 0, enforced: true });
   const [win, setWin] = useState(0);
   const [points, setPoints] = useState([]);
@@ -342,6 +350,7 @@ function OverviewTab({ d, lang, onToast, hostNodes, onTab }) {
         if (!alive) return;
         const a = adaptMetrics(m);
         setNodes(a.nodes);
+        setDash(a.dashboards);
         setTotals({ docs: a.total_docs, dataBytes: a.data_used_bytes, enforced: a.capacity_enforced });
         setLastOk(Date.now());
       })
@@ -484,15 +493,16 @@ function OverviewTab({ d, lang, onToast, hostNodes, onTab }) {
         ) : (
           <table className="dtable node-table" data-testid="node-table">
             <thead>
-              <tr><th>{t.cap_node}</th><th>{t.cpu}</th><th>{t.heap}</th><th>{enforced ? t.ov_node_data : t.ov_node_docs}</th><th>{t.ov_node_status}</th></tr>
+              <tr><th>{t.cap_node}</th><th>{t.cfg_pool}</th><th>{t.cpu}</th><th>{t.heap}</th><th>{enforced ? t.ov_node_data : t.ov_node_docs}</th><th>{t.ov_node_status}</th></tr>
             </thead>
             <tbody>
               {nodes.map(n => {
                 const hp = heapPct(n);
                 const dp = nodeDiskPct(n);
                 return (
-                  <tr key={n.name}>
+                  <tr key={n.name} data-pool={n.pool} data-testid={`node-row-${n.name}`}>
                     <td className="nm" data-label={t.cap_node} title={n.name}>{n.name}</td>
+                    <td data-label={t.cfg_pool}>{n.pool ? poolLabelOf(t, n.pool) : "—"}</td>
                     <td data-label={t.cpu}><MiniMeter label="" value={`${fmtInt(n.cpu, lang)}%`} pct={n.cpu} /></td>
                     <td data-label={t.heap}><MiniMeter label="" value={`${fmtInt(hp, lang)}%`} pct={hp} /></td>
                     <td data-label={enforced ? t.ov_node_data : t.ov_node_docs}>
@@ -510,6 +520,23 @@ function OverviewTab({ d, lang, onToast, hostNodes, onTab }) {
                   </tr>
                 );
               })}
+              {dash.map(p => (
+                <tr key={p.name} data-pool="dashboards" data-testid={`node-row-${p.name}`}>
+                  <td className="nm" data-label={t.cap_node} title={p.name}>{p.name}</td>
+                  <td data-label={t.cfg_pool}>Dashboards</td>
+                  <td data-label={t.cpu}>{p.cpuPct == null ? "—" : <MiniMeter label="" value={`${fmtInt(p.cpuPct, lang)}%`} pct={p.cpuPct} />}</td>
+                  {/* No JVM heap: memory in use over its limit, said so. */}
+                  <td data-label={t.heap} title={t.ov_dash_mem_hint}>
+                    {p.memPct == null ? "—" : <MiniMeter label="" value={fmt(t.ov_dash_mem, fmtInt(p.memPct, lang))} pct={p.memPct} />}
+                  </td>
+                  <td data-label={enforced ? t.ov_node_data : t.ov_node_docs}>—</td>
+                  <td data-label={t.ov_node_status}>
+                    <span className={`pill sm ${p.ready ? "green" : "yellow"}`}>
+                      <span className="dot" />{p.ready ? t.ov_node_ready : (p.phase || t.ov_node_pending)}
+                    </span>
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         )}
@@ -778,9 +805,7 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
   const cpuShown = p => cpuTyped[p.name] ?? untyped(p);
   const cpuInEffect = p => normCpu(cpuTyped[p.name]) || untyped(p);
   const sameCpu = (a, b) => { const x = cpuMillis(a); return x !== null && !Number.isNaN(x) && x === cpuMillis(b); };
-  const poolLabel = n => n === "nodes" ? t.tier_hot : n === "dashboards" ? "Dashboards"
-    : n === "masters" ? t.tier_masters_short : n === "ml" ? t.dedicated_ml : n === "coord" ? t.dedicated_coord
-    : (t[`tier_${n}`] || n);
+  const poolLabel = n => poolLabelOf(t, n);
   // A typed CPU is checked against its floor; whether it fits the servers is
   // the fit's call below.
   const cpuErrOf = p => normCpu(cpuTyped[p.name])

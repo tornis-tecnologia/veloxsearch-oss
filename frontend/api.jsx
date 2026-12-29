@@ -470,6 +470,21 @@ function adaptNodeStat(ns) {
     pvcPhase,
     pvcBound: pvcPhase === "" || pvcPhase === "Bound",
     docs: ns.docs || 0,
+    // ADR-077: the pool the node belongs to ("" = not one of its pods).
+    pool: ns.pool || "",
+  };
+}
+
+// DashboardsPodStat -> a Dashboards row of the Overview's node table
+// (ADR-077 amendment 4). Usage over limit, null when either is unknown.
+function adaptDashboardsPod(p) {
+  const pct = (used, limit) => (used != null && limit ? (used / limit) * 100 : null);
+  return {
+    name: p.name,
+    ready: !!p.ready,
+    phase: p.phase || "",
+    cpuPct: pct(p.cpu_used_millis, p.cpu_limit_millis),
+    memPct: pct(p.mem_used_bytes, p.mem_limit_bytes),
   };
 }
 
@@ -477,6 +492,7 @@ function adaptNodeStat(ns) {
 function adaptMetrics(metrics) {
   return {
     nodes: (metrics?.nodes || []).map(adaptNodeStat),
+    dashboards: (metrics?.dashboards || []).map(adaptDashboardsPod),
     total_docs: metrics?.total_docs || 0,
     store_size_bytes: metrics?.store_size_bytes || 0,
     // #95: the honest figures — actual OpenSearch data size, and whether the
