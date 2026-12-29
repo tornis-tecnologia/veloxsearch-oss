@@ -111,6 +111,12 @@ pub struct ClusterStatus {
     pub dashboards_cpu: String,
     #[serde(default)]
     pub dashboards_cpu_limit: String,
+    /// `spec.dashboards`' memory limit, "" when the CR has none, and the
+    /// replicas asked for (ADR-077 amendment 4).
+    #[serde(default)]
+    pub dashboards_memory: String,
+    #[serde(default)]
+    pub dashboards_replicas: u32,
 }
 
 /// One node pool as the CR carries it (ADR-077 amendment 3).
@@ -1227,6 +1233,8 @@ mod server {
             pools: s.pools,
             dashboards_cpu: s.dashboards_cpu,
             dashboards_cpu_limit: s.dashboards_cpu_limit,
+            dashboards_memory: s.dashboards_memory,
+            dashboards_replicas: s.dashboards_replicas,
         }
     }
 
@@ -1568,6 +1576,9 @@ mod server {
             // Set by both handlers from the request's `cpu` map (amendment 3).
             cpu: crate::tiers::CpuMap::new(),
             fit: false,
+            // Set by both handlers from the request's `dashboards` (amendment 4).
+            dashboards_memory: None,
+            dashboards_replicas: None,
         })
     }
 

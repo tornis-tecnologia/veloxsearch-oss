@@ -951,6 +951,11 @@ pub struct CreateOverrides {
     /// are listed only when the apply starts pods; a listing that fails
     /// skips the fit with a warning. A tenant is never checked (ADR-044).
     pub fit: bool,
+    /// Dashboards' memory (request = limit) and desired replicas the request
+    /// names (ADR-077 amendment 4), already checked by `api::parse_dashboards`.
+    /// `None` keeps what the CR carries (a save) or the default (a create).
+    pub dashboards_memory: Option<String>,
+    pub dashboards_replicas: Option<u32>,
 }
 
 /// The zones an apply renders for: a new deployment's request, or what an
@@ -1169,12 +1174,26 @@ pub async fn create_cluster(
     // replicas and the hold annotation exactly as the CR stores them: a save
     // never moves Dashboards replicas, so it can neither start a held
     // Dashboards early nor stop a running one.
+    //
+    // ADR-077 amendment 4: the replicas the person asks for are recorded on
+    // the CR (`LABEL_DASHBOARDS_REPLICAS`); the release starts that many,
+    // and a save with no hold on writes it.
+    let dashboards_desired = ov.dashboards_replicas.unwrap_or_else(|| {
+        dashboards_desired_of(
+            existing
+                .as_ref()
+                .and_then(|o| o.metadata.annotations.as_ref()),
+        )
+    });
     let (dashboards_hold, dashboards_replicas) = match existing.as_ref() {
         None => (Some(DASHBOARDS_HOLD_FIRST_BOOT.to_string()), 0),
-        Some(o) => (
-            dashboards_hold_of(o.metadata.annotations.as_ref()),
-            dashboards_replicas_of(&o.data),
-        ),
+        Some(o) => {
+            let hold = dashboards_hold_of(o.metadata.annotations.as_ref());
+            let stored = dashboards_replicas_of(&o.data);
+            let replicas =
+                dashboards_replicas_for_apply(stored, hold.is_some(), dashboards_desired);
+            (hold, replicas)
+        }
     };
 
     let mut annotations = serde_json::Map::new();
@@ -1182,6 +1201,20 @@ pub async fn create_cluster(
         annotations.insert(
             LABEL_DASHBOARDS_HOLD.to_string(),
             serde_json::Value::String(reason.clone()),
+        );
+    }
+    // Carried through every apply like the retention keys below: omitted, the
+    // server-side apply would prune it. Only written once it says more than
+    // the default of 1, so a deployment that never asked keeps its bytes.
+    if dashboards_desired != 1
+        || existing
+            .as_ref()
+            .and_then(|o| o.metadata.annotations.as_ref())
+            .is_some_and(|a| a.contains_key(LABEL_DASHBOARDS_REPLICAS))
+    {
+        annotations.insert(
+            LABEL_DASHBOARDS_REPLICAS.to_string(),
+            serde_json::Value::String(dashboards_desired.to_string()),
         );
     }
     if !ov.monitors.is_empty() {
@@ -1263,26 +1296,30 @@ pub async fn create_cluster(
     )?;
     let (dash_cpu, dash_cpu_limit) =
         dashboards_cpu_for_apply(existing.as_ref().map(|o| &o.data), &ov.cpu);
+    let (dash_mem, dash_mem_limit) = dashboards_memory_for_apply(
+        existing.as_ref().map(|o| &o.data),
+        ov.dashboards_memory.as_deref(),
+    );
     // The fit (ADR-077 amendment 3): the pods this apply starts must fit
     // what the servers have free, less the system's margin — refused here,
     // before the CR moves, rather than left Pending mid-roll. An admin's
     // only (`ov.fit`); a save gives back what the pools it rolls hold.
     if ov.fit {
         let (mut pods, back) = topology.demand(before.as_ref(), zones > 1);
-        let dash_before = existing
-            .as_ref()
-            .map(|o| dashboards_cpu_of(&o.data).map_or_else(|| dash_cpu.clone(), |c| c.0));
-        pods.extend(dashboards_demand(
-            &dash_cpu,
-            dash_before.as_deref(),
-            // A new deployment's Dashboards is held at 0 until first boot
-            // and then started: its pod is counted now.
-            if existing.is_none() {
-                1
-            } else {
-                u32::try_from(dashboards_replicas).unwrap_or(1)
-            },
-        ));
+        // A new deployment's Dashboards is held at 0 until first boot and
+        // then started: its desired pods are counted now. A CR without a
+        // Dashboards CPU or memory runs with the carried one: unchanged.
+        let dash_now = DashboardsRes {
+            cpu: dash_cpu.clone(),
+            memory: dash_mem.clone(),
+            replicas: dashboards_desired,
+        };
+        let dash_before = existing.as_ref().map(|o| DashboardsRes {
+            cpu: dashboards_cpu_of(&o.data).map_or_else(|| dash_cpu.clone(), |c| c.0),
+            memory: dashboards_memory_of(&o.data).map_or_else(|| dash_mem.clone(), |m| m.0),
+            replicas: dashboards_desired_of(o.metadata.annotations.as_ref()),
+        });
+        pods.extend(dashboards_demand(&dash_now, dash_before.as_ref()));
         if !pods.is_empty() {
             let rooms = crate::capacity::cluster_rooms().await;
             let given = if back.is_empty() {
@@ -1307,6 +1344,7 @@ pub async fn create_cluster(
             &dash_version,
             dashboards_replicas,
             (&dash_cpu, &dash_cpu_limit),
+            (&dash_mem, &dash_mem_limit),
         ),
         topology.render(&node_persistence(longhorn_sc)),
     );
@@ -3360,6 +3398,12 @@ pub struct Status {
     /// `spec.dashboards`' CPU request / limit, "" when it carries none.
     pub dashboards_cpu: String,
     pub dashboards_cpu_limit: String,
+    /// `spec.dashboards`' memory limit (what the person set: request = limit
+    /// once edited), "" when the CR has none (ADR-077 amendment 4).
+    pub dashboards_memory: String,
+    /// The Dashboards replicas asked for (`LABEL_DASHBOARDS_REPLICAS`, 1 when
+    /// unset) — not the stored count, which a hold keeps at 0.
+    pub dashboards_replicas: u32,
 }
 
 /// The pools a CR has, as the Config tab lists them (ADR-077 amendment 3),
@@ -3838,6 +3882,10 @@ async fn status_from(
         pools: pool_status(&obj.data),
         dashboards_cpu: dashboards_cpu.0,
         dashboards_cpu_limit: dashboards_cpu.1,
+        dashboards_memory: dashboards_memory_of(&obj.data)
+            .map(|m| m.1)
+            .unwrap_or_default(),
+        dashboards_replicas: dashboards_desired_of(obj.metadata.annotations.as_ref()),
     }
 }
 
@@ -5308,7 +5356,7 @@ async fn remediate_kibana_deadlock(namespace: &str, name: &str) -> bool {
         .patch(
             name,
             &PatchParams::default(),
-            &Patch::Merge(&dashboards_hold_patch(Some(DASHBOARDS_HOLD_REMEDIATION))),
+            &Patch::Merge(&dashboards_hold_patch(Some(DASHBOARDS_HOLD_REMEDIATION), 1)),
         )
         .await
     {
@@ -5345,12 +5393,18 @@ async fn remediate_kibana_deadlock(namespace: &str, name: &str) -> bool {
     .unwrap_or(false);
 
     // 3. Let it boot fresh: a clean migration on a settled cluster completes
-    //    in seconds, well inside the operator's probe budget.
+    //    in seconds, well inside the operator's probe budget — at the replicas
+    //    the person asked for (ADR-077 amendment 4).
+    let desired = api
+        .get(name)
+        .await
+        .map(|o| dashboards_desired_of(o.metadata.annotations.as_ref()))
+        .unwrap_or(1);
     if let Err(e) = api
         .patch(
             name,
             &PatchParams::default(),
-            &Patch::Merge(&dashboards_hold_patch(None)),
+            &Patch::Merge(&dashboards_hold_patch(None, desired)),
         )
         .await
     {
@@ -5500,16 +5554,78 @@ fn topology_for_apply(
 
 /// `spec.dashboards` as `create_cluster` applies it. Pure, so the rendering
 /// is testable without a cluster.
-fn dashboards_spec(version: &str, replicas: i64, cpu: (&str, &str)) -> serde_json::Value {
+fn dashboards_spec(
+    version: &str,
+    replicas: i64,
+    cpu: (&str, &str),
+    memory: (&str, &str),
+) -> serde_json::Value {
     serde_json::json!({
         "enable": true,
         "version": version,
         "replicas": replicas,
         "resources": {
-            "requests": { "memory": "512Mi", "cpu": cpu.0 },
-            "limits": { "memory": "1Gi", "cpu": cpu.1 }
+            "requests": { "memory": memory.0, "cpu": cpu.0 },
+            "limits": { "memory": memory.1, "cpu": cpu.1 }
         }
     })
+}
+
+/// `spec.dashboards`' memory `(request, limit)` as stored, when both are there.
+fn dashboards_memory_of(data: &serde_json::Value) -> Option<(String, String)> {
+    let at = |side: &str| {
+        data.pointer(&format!("/spec/dashboards/resources/{side}/memory"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    };
+    Some((at("requests")?, at("limits")?))
+}
+
+/// The Dashboards memory an apply writes (ADR-077 amendment 4): the one the
+/// request names, as one number (request = limit, ADR-035); else what the CR
+/// carries — a save never moves it — else, on a CR without any, the
+/// `512Mi`/`1Gi` every earlier version wrote; on a new deployment
+/// [`crate::tiers::DASHBOARDS_MEMORY`].
+fn dashboards_memory_for_apply(
+    existing: Option<&serde_json::Value>,
+    named: Option<&str>,
+) -> (String, String) {
+    if let Some(m) = named {
+        return (m.to_string(), m.to_string());
+    }
+    match existing {
+        Some(cr) => dashboards_memory_of(cr).unwrap_or_else(|| ("512Mi".into(), "1Gi".into())),
+        None => (
+            crate::tiers::DASHBOARDS_MEMORY.into(),
+            crate::tiers::DASHBOARDS_MEMORY.into(),
+        ),
+    }
+}
+
+/// Annotation carrying the Dashboards replica count the person asked for
+/// (ADR-077 amendment 4). `spec.dashboards.replicas` cannot hold it: it is 0
+/// while a hold is on, and the hold's release must know what to start.
+const LABEL_DASHBOARDS_REPLICAS: &str = "veloxsearch.ai/dashboards-replicas";
+
+/// The desired Dashboards replicas a CR records; absent, unparseable or 0
+/// reads as 1 — what every deployment before the annotation runs.
+fn dashboards_desired_of(annotations: Option<&std::collections::BTreeMap<String, String>>) -> u32 {
+    annotations
+        .and_then(|a| a.get(LABEL_DASHBOARDS_REPLICAS))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(1)
+}
+
+/// `spec.dashboards.replicas` for an apply: while a hold is on the stored
+/// value stays (0 — the release starts Dashboards, a save never does), else
+/// the desired count.
+fn dashboards_replicas_for_apply(stored: i64, held: bool, desired: u32) -> i64 {
+    if held {
+        stored
+    } else {
+        i64::from(desired)
+    }
 }
 
 /// `spec.dashboards`' CPU `(request, limit)` as stored, when both are there.
@@ -5522,27 +5638,38 @@ fn dashboards_cpu_of(data: &serde_json::Value) -> Option<(String, String)> {
     Some((at("requests")?, at("limits")?))
 }
 
-/// Dashboards' memory request, as [`dashboards_spec`] renders it.
-const DASHBOARDS_MEM_REQUEST: &str = "512Mi";
-
-/// Dashboards' pods for the fit (ADR-077 amendment 3): all of them on a
-/// create (`before` = `None`), and again when its CPU request changes — its
-/// Deployment surges a new pod before the old one goes, so nothing is given
-/// back; none when the CPU stays.
-fn dashboards_demand(
-    cpu: &str,
-    before: Option<&str>,
+/// What Dashboards runs with, for the fit: its CPU and memory requests and
+/// its desired replicas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DashboardsRes {
+    cpu: String,
+    memory: String,
     replicas: u32,
+}
+
+/// Dashboards' pods for the fit (ADR-077 amendments 3 and 4): every desired
+/// replica on a create (`before` = `None`), and again when its CPU, memory or
+/// replica count changes — its Deployment surges a new pod before the old
+/// one goes, so nothing is given back; none when nothing changes.
+fn dashboards_demand(
+    now: &DashboardsRes,
+    before: Option<&DashboardsRes>,
 ) -> Vec<crate::capacity::PodDemand> {
     let millis = |q: &str| crate::tiers::parse_cpu_millis(q).unwrap_or(0);
-    if before.is_some_and(|b| millis(b) == millis(cpu)) {
+    let bytes = crate::capacity::parse_qty_bytes;
+    let same = |b: &DashboardsRes| {
+        millis(&b.cpu) == millis(&now.cpu)
+            && bytes(&b.memory) == bytes(&now.memory)
+            && b.replicas == now.replicas
+    };
+    if before.is_some_and(same) {
         return Vec::new();
     }
-    (0..replicas)
+    (0..now.replicas)
         .map(|_| crate::capacity::PodDemand {
             pool: "dashboards".into(),
-            cpu_millis: millis(cpu),
-            mem_bytes: crate::capacity::parse_qty_bytes(DASHBOARDS_MEM_REQUEST),
+            cpu_millis: millis(&now.cpu),
+            mem_bytes: bytes(&now.memory),
             spread: false,
         })
         .collect()
@@ -5615,10 +5742,10 @@ fn dashboards_hold_of(
 /// hold. Replicas and annotation move in ONE request, so a CR can never say
 /// "released" while still at zero. Merge rather than apply: the same idiom
 /// as the version bump (`patch_version`) — it touches exactly these fields.
-fn dashboards_hold_patch(reason: Option<&str>) -> serde_json::Value {
+fn dashboards_hold_patch(reason: Option<&str>, desired: u32) -> serde_json::Value {
     serde_json::json!({
         "metadata": { "annotations": { LABEL_DASHBOARDS_HOLD: reason } },
-        "spec": { "dashboards": { "replicas": if reason.is_some() { 0 } else { 1 } } }
+        "spec": { "dashboards": { "replicas": if reason.is_some() { 0 } else { desired } } }
     })
 }
 
@@ -5708,11 +5835,15 @@ fn dashboards_hold_step(
 /// API server refuse it with a conflict instead of letting a stale decision
 /// land — an `Enforce` racing a `Release` must never leave a zero behind
 /// without the annotation that gets it released.
-fn hold_step_patch(step: HoldStep, resource_version: &str) -> Option<serde_json::Value> {
+fn hold_step_patch(
+    step: HoldStep,
+    resource_version: &str,
+    desired: u32,
+) -> Option<serde_json::Value> {
     let mut patch = match step {
         HoldStep::Nothing => return None,
         HoldStep::Enforce => serde_json::json!({ "spec": { "dashboards": { "replicas": 0 } } }),
-        HoldStep::Release => dashboards_hold_patch(None),
+        HoldStep::Release => dashboards_hold_patch(None, desired),
         HoldStep::ClearStale => serde_json::json!({
             "metadata": { "annotations": { LABEL_DASHBOARDS_HOLD: null } }
         }),
@@ -5755,7 +5886,8 @@ async fn apply_hold_step(
         release_due,
     );
     let rv = obj.metadata.resource_version.clone().unwrap_or_default();
-    let Some(patch) = hold_step_patch(step, &rv) else {
+    let desired = dashboards_desired_of(obj.metadata.annotations.as_ref());
+    let Some(patch) = hold_step_patch(step, &rv, desired) else {
         return HoldStep::Nothing;
     };
     match cluster_api_in(client, namespace)
@@ -8523,7 +8655,7 @@ mod tests {
         let spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1, ("200m", "500m")),
+            dashboards_spec("3.0.0", 1, ("200m", "500m"), ("512Mi", "1Gi")),
             topology.render(&node_persistence(true)),
         );
         let pools = spec["nodePools"].as_array().unwrap();
@@ -8551,7 +8683,7 @@ mod tests {
         let mut spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1, ("200m", "500m")),
+            dashboards_spec("3.0.0", 1, ("200m", "500m"), ("512Mi", "1Gi")),
             vec![ml, hot],
         );
         carry_restart_stamps(&mut spec, Some(&cr));
@@ -8586,7 +8718,7 @@ mod tests {
         let mut spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1, ("200m", "500m")),
+            dashboards_spec("3.0.0", 1, ("200m", "500m"), ("512Mi", "1Gi")),
             topology.render(&node_persistence(true)),
         );
         carry_restart_stamps(&mut spec, Some(&cr));
@@ -8807,14 +8939,17 @@ mod tests {
 
     #[test]
     fn a_held_dashboards_spec_renders_zero_replicas() {
-        let held = dashboards_spec("3.3.0", 0, ("200m", "500m"));
+        let held = dashboards_spec("3.3.0", 0, ("200m", "500m"), ("512Mi", "1Gi"));
         assert_eq!(held["replicas"], 0);
         assert_eq!(
             held["enable"], true,
             "held is not disabled: the Deployment must exist"
         );
         assert_eq!(held["version"], "3.3.0");
-        assert_eq!(dashboards_spec("3.3.0", 1, ("200m", "500m"))["replicas"], 1);
+        assert_eq!(
+            dashboards_spec("3.3.0", 1, ("200m", "500m"), ("512Mi", "1Gi"))["replicas"],
+            1
+        );
     }
 
     /// What the API server stores after the operator's first full update of a
@@ -8833,7 +8968,7 @@ mod tests {
 
     #[test]
     fn a_hold_the_operator_rewrote_to_one_is_enforced_again() {
-        let sent = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 0, ("200m", "500m")) } });
+        let sent = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 0, ("200m", "500m"), ("512Mi", "1Gi")) } });
         assert_eq!(dashboards_replicas_of(&sent), 0);
         let stored = operator_first_write(&sent);
         // the stored CR is NOT what we sent — the premise the first cut missed
@@ -8849,7 +8984,7 @@ mod tests {
             HoldStep::Nothing
         );
         // a nonzero replicas survives the same round trip untouched
-        let running = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")) } });
+        let running = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m"), ("512Mi", "1Gi")) } });
         assert_eq!(dashboards_replicas_of(&operator_first_write(&running)), 1);
         // absent reads as the CRD default, as the API server would store it
         assert_eq!(dashboards_replicas_of(&serde_json::json!({})), 1);
@@ -8875,7 +9010,7 @@ mod tests {
                 HoldStep::Release
             );
         }
-        let p = hold_step_patch(HoldStep::ClearStale, "42").unwrap();
+        let p = hold_step_patch(HoldStep::ClearStale, "42", 1).unwrap();
         assert!(
             p.get("spec").is_none(),
             "ClearStale must not touch replicas"
@@ -8904,18 +9039,18 @@ mod tests {
 
     #[test]
     fn every_hold_write_is_pinned_to_the_version_it_was_decided_on() {
-        assert_eq!(hold_step_patch(HoldStep::Nothing, "7"), None);
+        assert_eq!(hold_step_patch(HoldStep::Nothing, "7", 1), None);
         for step in [HoldStep::Enforce, HoldStep::Release, HoldStep::ClearStale] {
-            let p = hold_step_patch(step, "7").unwrap();
+            let p = hold_step_patch(step, "7", 1).unwrap();
             assert_eq!(p["metadata"]["resourceVersion"], "7", "{step:?}");
         }
-        let enforce = hold_step_patch(HoldStep::Enforce, "7").unwrap();
+        let enforce = hold_step_patch(HoldStep::Enforce, "7", 1).unwrap();
         assert_eq!(enforce["spec"]["dashboards"]["replicas"], 0);
         assert!(
             enforce["metadata"].get("annotations").is_none(),
             "Enforce keeps the annotation as it is"
         );
-        let release = hold_step_patch(HoldStep::Release, "7").unwrap();
+        let release = hold_step_patch(HoldStep::Release, "7", 1).unwrap();
         assert_eq!(release["spec"]["dashboards"]["replicas"], 1);
         assert!(release["metadata"]["annotations"][LABEL_DASHBOARDS_HOLD].is_null());
     }
@@ -8925,7 +9060,7 @@ mod tests {
         // Operator 3.0.x has no probe or strategy field under
         // spec.dashboards; an unknown field would be pruned by the API server
         // and read as a fix that is not there.
-        let spec = dashboards_spec("3.3.0", 0, ("200m", "500m"));
+        let spec = dashboards_spec("3.3.0", 0, ("200m", "500m"), ("512Mi", "1Gi"));
         let keys: Vec<&str> = spec
             .as_object()
             .unwrap()
@@ -8942,13 +9077,13 @@ mod tests {
 
     #[test]
     fn hold_and_release_move_replicas_and_annotation_together() {
-        let hold = dashboards_hold_patch(Some(DASHBOARDS_HOLD_REMEDIATION));
+        let hold = dashboards_hold_patch(Some(DASHBOARDS_HOLD_REMEDIATION), 1);
         assert_eq!(hold["spec"]["dashboards"]["replicas"], 0);
         assert_eq!(
             hold["metadata"]["annotations"][LABEL_DASHBOARDS_HOLD],
             DASHBOARDS_HOLD_REMEDIATION
         );
-        let release = dashboards_hold_patch(None);
+        let release = dashboards_hold_patch(None, 1);
         assert_eq!(release["spec"]["dashboards"]["replicas"], 1);
         // present-and-null is the merge-patch delete of the annotation
         let ann = release["metadata"]["annotations"].as_object().unwrap();
@@ -10672,7 +10807,7 @@ mod tests {
             let spec = cluster_spec(
                 "prod",
                 general,
-                dashboards_spec(&dash, dash_replicas, ("200m", "500m")),
+                dashboards_spec(&dash, dash_replicas, ("200m", "500m"), ("512Mi", "1Gi")),
                 legacy_pools(3, "10Gi", "2Gi", "500m", "1"),
             );
             assert_eq!(spec["confMgmt"]["smartScaler"], true, "{spec}");
@@ -10752,7 +10887,7 @@ mod tests {
     fn cr_restart(stamp: Option<&str>) -> serde_json::Value {
         let mut cr = serde_json::json!({ "spec": {
             "nodePools": legacy_pools(3, "30Gi", "4Gi", "500m", "2"),
-            "dashboards": dashboards_spec("2.19.1", 1, ("200m", "500m")),
+            "dashboards": dashboards_spec("2.19.1", 1, ("200m", "500m"), ("512Mi", "1Gi")),
         }});
         if let Some(s) = stamp {
             cr["spec"]["nodePools"][0]["annotations"] =
@@ -10836,7 +10971,7 @@ mod tests {
             cluster_spec(
                 "c",
                 serde_json::json!({ "version": "2.19.1" }),
-                dashboards_spec("2.19.1", 1, ("200m", "500m")),
+                dashboards_spec("2.19.1", 1, ("200m", "500m"), ("512Mi", "1Gi")),
                 legacy_pools(3, "30Gi", "4Gi", "500m", "2"),
             )
         };
@@ -11365,7 +11500,7 @@ mod tests {
         let spec = cluster_spec(
             name,
             general,
-            dashboards_spec(&versions_of(None).1, 0, ("200m", "500m")),
+            dashboards_spec(&versions_of(None).1, 0, ("200m", "500m"), ("1Gi", "1Gi")),
             topology.render(&node_persistence(false)),
         );
         let list = serde_json::json!({
@@ -11461,18 +11596,95 @@ mod tests {
     }
 
     /// Dashboards adds to the fit only when it starts new pods: on a create,
-    /// or when its CPU changes (its Deployment surges a new pod before the
-    /// old one goes, so nothing is given back).
+    /// or when its CPU, memory or replica count changes — every desired
+    /// replica then, since its Deployment surges a new pod before the old one
+    /// goes (nothing given back).
     #[test]
-    fn dashboards_demands_only_when_its_cpu_changes() {
-        let d = dashboards_demand("300m", Some("250m"), 1);
-        assert_eq!(d.len(), 1);
+    fn dashboards_demands_on_memory_or_replicas_change() {
+        let res = |cpu: &str, memory: &str, replicas: u32| DashboardsRes {
+            cpu: cpu.into(),
+            memory: memory.into(),
+            replicas,
+        };
+        let was = res("250m", "1Gi", 1);
+        assert!(dashboards_demand(&res("250m", "1Gi", 1), Some(&was)).is_empty());
+        let d = dashboards_demand(&res("300m", "1Gi", 1), Some(&was));
         assert_eq!(
-            (d[0].pool.as_str(), d[0].cpu_millis, d[0].mem_bytes),
-            ("dashboards", 300, 512 << 20)
+            (d.len(), d[0].pool.as_str(), d[0].cpu_millis, d[0].mem_bytes),
+            (1, "dashboards", 300, 1 << 30)
         );
-        assert!(dashboards_demand("250m", Some("250m"), 1).is_empty());
-        assert_eq!(dashboards_demand("250m", None, 2).len(), 2);
+        let d = dashboards_demand(&res("250m", "2Gi", 1), Some(&was));
+        assert_eq!((d.len(), d[0].mem_bytes), (1, 2 << 30));
+        assert_eq!(
+            dashboards_demand(&res("250m", "1Gi", 2), Some(&was)).len(),
+            2
+        );
+        assert_eq!(dashboards_demand(&res("250m", "1Gi", 2), None).len(), 2);
+    }
+
+    /// One number, request = limit (ADR-035); what a CR carries is kept
+    /// unless named, and a CR with none reads as what every earlier version
+    /// wrote (512Mi / 1Gi).
+    #[test]
+    fn dashboards_memory_is_one_number() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            dashboards_memory_for_apply(None, Some("2Gi")),
+            pair("2Gi", "2Gi")
+        );
+        assert_eq!(dashboards_memory_for_apply(None, None), pair("1Gi", "1Gi"));
+        let legacy = serde_json::json!({ "spec": { "dashboards":
+            dashboards_spec("3.3.0", 1, ("200m", "500m"), ("512Mi", "1Gi")) } });
+        assert_eq!(
+            dashboards_memory_for_apply(Some(&legacy), None),
+            pair("512Mi", "1Gi")
+        );
+        assert_eq!(
+            dashboards_memory_for_apply(Some(&legacy), Some("2Gi")),
+            pair("2Gi", "2Gi")
+        );
+        let bare = serde_json::json!({ "spec": { "dashboards": {} } });
+        assert_eq!(
+            dashboards_memory_for_apply(Some(&bare), None),
+            pair("512Mi", "1Gi")
+        );
+        let spec = dashboards_spec("3.3.0", 1, ("200m", "500m"), ("2Gi", "2Gi"));
+        assert_eq!(spec["resources"]["requests"]["memory"], "2Gi");
+        assert_eq!(spec["resources"]["limits"]["memory"], "2Gi");
+    }
+
+    /// The hold's release starts the replicas the person asked for, not 1.
+    #[test]
+    fn the_release_restores_the_desired_replicas() {
+        assert_eq!(
+            dashboards_hold_patch(None, 2)["spec"]["dashboards"]["replicas"],
+            2
+        );
+        assert_eq!(
+            dashboards_hold_patch(Some(DASHBOARDS_HOLD_REMEDIATION), 2)["spec"]["dashboards"]
+                ["replicas"],
+            0
+        );
+        let p = hold_step_patch(HoldStep::Release, "7", 3).unwrap();
+        assert_eq!(p["spec"]["dashboards"]["replicas"], 3);
+    }
+
+    /// A save during a hold keeps the zero (the release starts Dashboards);
+    /// the desired count lives on the annotation, absent or nonsense = 1.
+    #[test]
+    fn a_held_save_keeps_zero_and_records_the_desired() {
+        assert_eq!(dashboards_replicas_for_apply(0, true, 2), 0);
+        assert_eq!(dashboards_replicas_for_apply(1, false, 2), 2);
+        let ann = |v: &str| {
+            std::collections::BTreeMap::from([(
+                LABEL_DASHBOARDS_REPLICAS.to_string(),
+                v.to_string(),
+            )])
+        };
+        assert_eq!(dashboards_desired_of(Some(&ann("2"))), 2);
+        assert_eq!(dashboards_desired_of(Some(&ann("0"))), 1);
+        assert_eq!(dashboards_desired_of(Some(&ann("x"))), 1);
+        assert_eq!(dashboards_desired_of(None), 1);
     }
 
     #[test]
@@ -11483,7 +11695,7 @@ mod tests {
             dashboards_cpu_for_apply(None, &none),
             ("250m".to_string(), "500m".to_string())
         );
-        let legacy = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")) } });
+        let legacy = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m"), ("512Mi", "1Gi")) } });
         assert_eq!(
             dashboards_cpu_for_apply(Some(&legacy), &none),
             ("200m".to_string(), "500m".to_string())
@@ -11502,7 +11714,7 @@ mod tests {
             dashboards_cpu_for_apply(Some(&legacy), &named),
             ("300m".to_string(), "600m".to_string())
         );
-        let spec = dashboards_spec("3.3.0", 1, ("300m", "600m"));
+        let spec = dashboards_spec("3.3.0", 1, ("300m", "600m"), ("512Mi", "1Gi"));
         assert_eq!(spec["resources"]["requests"]["cpu"], "300m");
         assert_eq!(spec["resources"]["limits"]["cpu"], "600m");
         assert_eq!(spec["resources"]["requests"]["memory"], "512Mi");
@@ -11511,7 +11723,7 @@ mod tests {
     #[test]
     fn status_lists_every_pool_with_its_cpu() {
         let cr = serde_json::json!({ "spec": {
-            "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")),
+            "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m"), ("512Mi", "1Gi")),
             "nodePools": [
                 { "component": "nodes", "replicas": 3, "diskSize": "10Gi", "roles": ["data"],
                   "resources": { "requests": { "memory": "4Gi", "cpu": "1" }, "limits": { "memory": "4Gi", "cpu": "2" } } },
