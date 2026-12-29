@@ -139,6 +139,9 @@ pub struct PodDemand {
     pub pool: String,
     pub cpu_millis: u64,
     pub mem_bytes: u64,
+    /// The pool spreads its pods over the servers (zones, ADR-077 amendment
+    /// 2: a hard hostname spread, maxSkew 1).
+    pub spread: bool,
 }
 
 /// The first pod with no server to go to: its pool, how many pods that pool
@@ -151,6 +154,8 @@ pub struct FitError {
     pub mem_bytes: u64,
     pub max_cpu_millis: u64,
     pub max_mem_bytes: u64,
+    /// Refused by the spread: a server the pool must also use has no room.
+    pub spread: bool,
 }
 
 /// `4`, `3.5`, `0.75`, `23.53` — cores, to two decimals, truncated (a free
@@ -176,6 +181,21 @@ pub fn fmt_mem(bytes: u64) -> String {
 
 impl std::fmt::Display for FitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let margin = format!(
+            "10% of each server, at least {} vCPU and {}, is kept for the system",
+            fmt_cpu(RESERVE_MIN_CPU_MILLIS),
+            fmt_mem(RESERVE_MIN_MEM_BYTES),
+        );
+        if self.spread {
+            return write!(
+                f,
+                "{}: {} × {} vCPU / {} memory must spread one per server (zones), and a server has no room for one ({margin})",
+                self.pool,
+                self.pods,
+                fmt_cpu(self.cpu_millis),
+                fmt_mem(self.mem_bytes),
+            );
+        }
         let short = match (
             self.cpu_millis > self.max_cpu_millis,
             self.mem_bytes > self.max_mem_bytes,
@@ -183,19 +203,17 @@ impl std::fmt::Display for FitError {
             (true, true) => "CPU and memory",
             (true, false) => "CPU",
             (false, true) => "memory",
-            (false, false) => "CPU and memory on one server",
+            (false, false) => "room for all of them",
         };
         write!(
             f,
-            "{}: not enough free {short} — {} × {} vCPU / {} memory; the most any server has free is {} vCPU / {} (10% of each server, at least {} vCPU and {}, is kept for the system)",
+            "{}: not enough free {short} — {} × {} vCPU / {} memory; the servers have at most {} vCPU and {} free on one ({margin})",
             self.pool,
             self.pods,
             fmt_cpu(self.cpu_millis),
             fmt_mem(self.mem_bytes),
             fmt_cpu(self.max_cpu_millis),
             fmt_mem(self.max_mem_bytes),
-            fmt_cpu(RESERVE_MIN_CPU_MILLIS),
-            fmt_mem(RESERVE_MIN_MEM_BYTES),
         )
     }
 }
@@ -206,31 +224,38 @@ impl std::error::Error for FitError {}
 /// Best fit, largest first: each pod, by CPU then memory, goes to the server
 /// with the least CPU left that still has room for its CPU and its memory —
 /// packing, so a set that fits is not refused for the order it was tried in.
+/// A spread pod (a zoned pool) may only go to a server holding the fewest of
+/// its pool so far, as the scheduler's hard hostname spread allows. A refusal
+/// reports the largest rooms as listed — what the room line shows.
 pub fn fit(rooms: &[ServerRoom], pods: &[PodDemand]) -> Result<(), FitError> {
     let mut left: Vec<(u64, u64)> = rooms.iter().map(|r| (r.cpu_millis, r.mem_bytes)).collect();
+    let mut held: BTreeMap<(&str, usize), u32> = BTreeMap::new();
     let mut order: Vec<&PodDemand> = pods.iter().collect();
     order.sort_by_key(|p| std::cmp::Reverse((p.cpu_millis, p.mem_bytes)));
     for p in order {
-        let best = left
-            .iter_mut()
-            .filter(|(c, m)| *c >= p.cpu_millis && *m >= p.mem_bytes)
-            .min_by_key(|(c, m)| (*c, *m));
-        match best {
-            Some((c, m)) => {
-                *c -= p.cpu_millis;
-                *m -= p.mem_bytes;
-            }
-            None => {
-                return Err(FitError {
-                    pool: p.pool.clone(),
-                    pods: pods.iter().filter(|q| q.pool == p.pool).count() as u32,
-                    cpu_millis: p.cpu_millis,
-                    mem_bytes: p.mem_bytes,
-                    max_cpu_millis: left.iter().map(|l| l.0).max().unwrap_or(0),
-                    max_mem_bytes: left.iter().map(|l| l.1).max().unwrap_or(0),
-                })
-            }
-        }
+        let count = |i: usize| held.get(&(p.pool.as_str(), i)).copied().unwrap_or(0);
+        let fewest = (0..left.len()).map(count).min().unwrap_or(0);
+        let best = (0..left.len())
+            .filter(|&i| left[i].0 >= p.cpu_millis && left[i].1 >= p.mem_bytes)
+            .filter(|&i| !p.spread || count(i) == fewest)
+            .min_by_key(|&i| left[i]);
+        let Some(i) = best else {
+            let fits_somewhere = left
+                .iter()
+                .any(|(c, m)| *c >= p.cpu_millis && *m >= p.mem_bytes);
+            return Err(FitError {
+                pool: p.pool.clone(),
+                pods: pods.iter().filter(|q| q.pool == p.pool).count() as u32,
+                cpu_millis: p.cpu_millis,
+                mem_bytes: p.mem_bytes,
+                max_cpu_millis: rooms.iter().map(|r| r.cpu_millis).max().unwrap_or(0),
+                max_mem_bytes: rooms.iter().map(|r| r.mem_bytes).max().unwrap_or(0),
+                spread: p.spread && fits_somewhere,
+            });
+        };
+        left[i].0 -= p.cpu_millis;
+        left[i].1 -= p.mem_bytes;
+        *held.entry((p.pool.as_str(), i)).or_default() += 1;
     }
     Ok(())
 }
@@ -240,9 +265,96 @@ pub async fn cluster_servers() -> Result<u32> {
     Ok(cluster_capacity().await?.servers)
 }
 
-/// What every server has free, for the fit of a create or save.
+/// The rooms, only when what the pods request was read: without it every
+/// server would look empty and the fit would pass anything (final review).
+pub fn rooms_of(
+    nodes: &[NodeCapacity],
+    longhorn: bool,
+    requests_read: bool,
+) -> Option<Vec<ServerRoom>> {
+    requests_read.then(|| server_rooms(nodes, longhorn))
+}
+
+/// What every server has free, for the fit of a create or save — the lean
+/// read: nodes, every pod's requests and the Longhorn disks; no metrics and
+/// no per-node kubelet call, so a save is not held up by a slow kubelet. A
+/// pod listing that fails is an error (the caller skips the fit), never
+/// empty servers.
 pub async fn cluster_rooms() -> Result<Vec<ServerRoom>> {
-    Ok(cluster_capacity().await?.rooms)
+    let client = crate::k8s::client().await?;
+    let node_list = Api::<Node>::all(client.clone())
+        .list(&ListParams::default())
+        .await
+        .context("listing nodes")?;
+    let requested = pod_requests(&client)
+        .await
+        .context("listing what the pods request")?;
+    let longhorn = longhorn_disks(&client).await.unwrap_or_default();
+    let nodes: Vec<NodeCapacity> = node_list
+        .items
+        .iter()
+        .map(|node| {
+            let name = node.metadata.name.clone().unwrap_or_default();
+            let (cpu, mem) = allocatable(node);
+            let (cpu_req, mem_req) = requested.get(&name).copied().unwrap_or((0, 0));
+            NodeCapacity {
+                ready: conditions(node).0,
+                schedulable: schedulable(node),
+                cpu: ResUse {
+                    total: cpu,
+                    used: None,
+                    requested: Some(cpu_req),
+                },
+                mem: ResUse {
+                    total: mem,
+                    used: None,
+                    requested: Some(mem_req),
+                },
+                storage: longhorn.get(&name).map(|&(max, avail)| ResUse {
+                    total: max,
+                    used: Some(max.saturating_sub(avail)),
+                    requested: None,
+                }),
+                name,
+                ..Default::default()
+            }
+        })
+        .collect();
+    Ok(server_rooms(&nodes, !longhorn.is_empty()))
+}
+
+/// A node's allocatable CPU (millicores) and memory (bytes): what the
+/// scheduler can hand out.
+fn allocatable(node: &Node) -> (u64, u64) {
+    let alloc = node.status.as_ref().and_then(|s| s.allocatable.as_ref());
+    let get = |k: &str| alloc.and_then(|a| a.get(k)).map(|q| q.0.clone());
+    (
+        get("cpu").map(|q| parse_cpu_millis(&q)).unwrap_or(0),
+        get("memory").map(|q| parse_qty_bytes(&q)).unwrap_or(0),
+    )
+}
+
+/// Whether a node is Ready, and its active pressures.
+fn conditions(node: &Node) -> (bool, Vec<String>) {
+    let mut ready = false;
+    let mut pressures = Vec::new();
+    for c in node
+        .status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .into_iter()
+        .flatten()
+    {
+        let active = c.status == "True";
+        match c.type_.as_str() {
+            "Ready" => ready = active,
+            "MemoryPressure" | "DiskPressure" | "PIDPressure" if active => {
+                pressures.push(c.type_.clone())
+            }
+            _ => {}
+        }
+    }
+    (ready, pressures)
 }
 
 pub async fn cluster_capacity() -> Result<ClusterCapacity> {
@@ -257,7 +369,13 @@ pub async fn cluster_capacity() -> Result<ClusterCapacity> {
     // Best-effort enrichers — an empty map just means that column reads "n/d".
     let used = node_metrics(&client).await.unwrap_or_default();
     let metrics_available = !used.is_empty();
-    let requested = pod_requests(&client).await.unwrap_or_default();
+    let (requested, requests_read) = match pod_requests(&client).await {
+        Ok(r) => (r, true),
+        Err(e) => {
+            tracing::warn!("capacity: could not list what the pods request: {e:#}");
+            (BTreeMap::new(), false)
+        }
+    };
     let longhorn = longhorn_disks(&client).await.unwrap_or_default();
 
     let mut nodes = Vec::with_capacity(node_list.items.len());
@@ -271,15 +389,7 @@ pub async fn cluster_capacity() -> Result<ClusterCapacity> {
         // Allocatable is what the scheduler can actually hand out — the honest
         // denominator for "room for another deployment". Capacity ≈ allocatable
         // on K3S (tiny system reservation), so we use allocatable throughout.
-        let alloc = status.and_then(|s| s.allocatable.as_ref());
-        let cpu_cap = alloc
-            .and_then(|a| a.get("cpu"))
-            .map(|q| parse_cpu_millis(&q.0))
-            .unwrap_or(0);
-        let mem_cap = alloc
-            .and_then(|a| a.get("memory"))
-            .map(|q| parse_qty_bytes(&q.0))
-            .unwrap_or(0);
+        let (cpu_cap, mem_cap) = allocatable(node);
 
         let (n_cpu_used, n_mem_used) = used.get(&name).copied().unwrap_or((0, 0));
         let (n_cpu_req, n_mem_req) = requested.get(&name).copied().unwrap_or((0, 0));
@@ -292,20 +402,7 @@ pub async fn cluster_capacity() -> Result<ClusterCapacity> {
         mem_req += n_mem_req;
 
         // Node conditions: Ready + any active *Pressure* the admin should see.
-        let mut ready = false;
-        let mut pressures = Vec::new();
-        if let Some(conds) = status.and_then(|s| s.conditions.as_ref()) {
-            for c in conds {
-                let active = c.status == "True";
-                match c.type_.as_str() {
-                    "Ready" => ready = active,
-                    "MemoryPressure" | "DiskPressure" | "PIDPressure" if active => {
-                        pressures.push(c.type_.clone())
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let (ready, pressures) = conditions(node);
 
         let host_disk = host_disk(&client, &name)
             .await
@@ -371,7 +468,7 @@ pub async fn cluster_capacity() -> Result<ClusterCapacity> {
         .collect();
 
     let servers = servers(&nodes, storage.is_some());
-    let rooms = server_rooms(&nodes, storage.is_some());
+    let rooms = rooms_of(&nodes, storage.is_some(), requests_read);
     Ok(ClusterCapacity {
         servers,
         rooms,
@@ -673,6 +770,7 @@ mod tests {
             pool: pool.into(),
             cpu_millis,
             mem_bytes,
+            spread: false,
         }
     }
 
@@ -712,9 +810,46 @@ mod tests {
         let e = fit(&rooms, &vec![pod("nodes", 3000, GI); 3]).unwrap_err();
         assert_eq!(
             (e.pool.as_str(), e.pods, e.cpu_millis, e.max_cpu_millis),
-            ("nodes", 3, 3000, 1000)
+            ("nodes", 3, 3000, 4000)
         );
         assert!(e.to_string().contains("nodes"), "{e}");
+    }
+
+    /// A zoned pool spreads one per server (the hard hostname spread,
+    /// maxSkew 1, ADR-077 amendment 2): a pod must go to a server holding the
+    /// fewest of its pool, so a small server refuses the pool even when two
+    /// big ones could take all three by packing (final review).
+    #[test]
+    fn fit_spreads_a_zoned_pool() {
+        let rooms = [
+            room("a", 1500, 64 * GI),
+            room("b", 4000, 64 * GI),
+            room("c", 4000, 64 * GI),
+        ];
+        let packed = vec![pod("nodes", 2000, GI); 3];
+        assert_eq!(fit(&rooms, &packed), Ok(()));
+        let spread: Vec<_> = packed
+            .into_iter()
+            .map(|p| PodDemand { spread: true, ..p })
+            .collect();
+        let e = fit(&rooms, &spread).unwrap_err();
+        assert_eq!((e.pool.as_str(), e.spread), ("nodes", true));
+        assert!(e.to_string().contains("one per server"), "{e}");
+        let roomy = [
+            room("a", 2000, 64 * GI),
+            room("b", 4000, 64 * GI),
+            room("c", 4000, 64 * GI),
+        ];
+        assert_eq!(fit(&roomy, &spread), Ok(()));
+    }
+
+    /// Without what the pods on them request, servers would look empty and
+    /// the fit would pass anything: no requests read, no rooms (final review).
+    #[test]
+    fn rooms_need_the_pods_requests() {
+        let nodes = [node("a", (8000, 0), (64 * GI, 0), true)];
+        assert_eq!(rooms_of(&nodes, false, false), None);
+        assert_eq!(rooms_of(&nodes, false, true).map(|r| r.len()), Some(1));
     }
 
     #[test]

@@ -946,11 +946,11 @@ pub struct CreateOverrides {
     /// amendment 3), already checked by `tiers::parse_cpu`. Create and save
     /// alike; a pool not named keeps its suggested (create) or read (save) CPU.
     pub cpu: crate::tiers::CpuMap,
-    /// What the servers have free (ADR-077 amendment 3, the fit): `Some` for
-    /// an admin whose listing worked, and then the pods this apply would
-    /// start must fit in it; `None` = no fit check (a tenant, or a failed
-    /// listing).
-    pub rooms: Option<Vec<crate::api::ServerRoom>>,
+    /// Whether the pods this apply starts must fit what the servers have
+    /// free (ADR-077 amendment 3, the fit): an admin's request. The servers
+    /// are listed only when the apply starts pods; a listing that fails
+    /// skips the fit with a warning. A tenant is never checked (ADR-044).
+    pub fit: bool,
 }
 
 /// The zones an apply renders for: a new deployment's request, or what an
@@ -1287,9 +1287,9 @@ pub async fn create_cluster(
     // The fit (ADR-077 amendment 3): the pods this apply starts must fit
     // what the servers have free, less the system's margin — refused here,
     // before the CR moves, rather than left Pending mid-roll. An admin's
-    // only (`ov.rooms`); a save gives back what the pools it rolls hold.
-    if let Some(rooms) = &ov.rooms {
-        let (mut pods, back) = topology.demand(before.as_ref());
+    // only (`ov.fit`); a save gives back what the pools it rolls hold.
+    if ov.fit {
+        let (mut pods, back) = topology.demand(before.as_ref(), zones > 1);
         let dash_before = existing
             .as_ref()
             .map(|o| dashboards_cpu_of(&o.data).map_or_else(|| dash_cpu.clone(), |c| c.0));
@@ -1304,17 +1304,21 @@ pub async fn create_cluster(
                 u32::try_from(dashboards_replicas).unwrap_or(1)
             },
         ));
-        let given = if back.is_empty() {
-            Ok(BTreeMap::new())
-        } else {
-            own_requests(&client, dep, &back).await
-        };
-        match given {
-            Ok(given) if !pods.is_empty() => {
-                crate::capacity::fit(&crate::capacity::with_give_back(rooms, &given), &pods)?
+        if !pods.is_empty() {
+            let rooms = crate::capacity::cluster_rooms().await;
+            let given = if back.is_empty() {
+                Ok(BTreeMap::new())
+            } else {
+                own_requests(&client, dep, &back).await
+            };
+            match (rooms, given) {
+                (Ok(rooms), Ok(given)) => {
+                    crate::capacity::fit(&crate::capacity::with_give_back(&rooms, &given), &pods)?
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::warn!("fit skipped for {name}: {e:#}")
+                }
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("fit skipped: could not list {name}'s pods: {e:#}"),
         }
     }
     let mut spec = cluster_spec(
@@ -5499,6 +5503,7 @@ fn dashboards_demand(
             pool: "dashboards".into(),
             cpu_millis: millis(cpu),
             mem_bytes: crate::capacity::parse_qty_bytes(DASHBOARDS_MEM_REQUEST),
+            spread: false,
         })
         .collect()
 }

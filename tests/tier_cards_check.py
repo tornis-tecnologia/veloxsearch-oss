@@ -361,6 +361,34 @@ def zones_three_servers(page):
     ok("zones_three_servers")
 
 
+def fit_spreads_zones(page):
+    """Zones spread a pool one per server (a hard hostname spread): with a
+    1.5 vCPU server among two of 4, 3 hot pods of 2 vCPU over 3 zones cannot
+    start, though two big servers could pack them (final review)."""
+    servers["n"] = 3
+    rooms["v"] = [{"name": "a", "cpu_millis": 1500, "mem_bytes": 64 * GI},
+                  {"name": "b", "cpu_millis": 4000, "mem_bytes": 64 * GI},
+                  {"name": "c", "cpu_millis": 4000, "mem_bytes": 64 * GI}]
+    try:
+        open_wizard(page)
+        next_step(page)
+        tid(page, "zones-3").wait_for()
+        tid(page, "tier-hot-cpu").fill("2")
+        try:
+            tid(page, "fit-err").first.wait_for(timeout=15000)
+        except Exception:
+            return fail("fit_spreads_zones", "3 × 2 vCPU over 3 zones passes with a 1.5 vCPU server")
+        if not tid(page, "wizard-next").is_disabled():
+            return fail("fit_spreads_zones", "does not block Next")
+        tid(page, "tier-hot-cpu").fill("1")
+        page.wait_for_timeout(200)
+        if tid(page, "fit-err").count():
+            return fail("fit_spreads_zones", f"1 vCPU per zone refused: {tid(page, 'fit-err').first.inner_text()!r}")
+        ok("fit_spreads_zones")
+    finally:
+        rooms["v"] = ROOMS
+
+
 def zones_tier_per_zone(page):
     servers["n"] = 3
     open_wizard(page)
@@ -483,6 +511,7 @@ with sync_playwright() as p:
         lambda: tiered_preset_cpu_total(page),
         lambda: zones_one_server(page),
         lambda: zones_three_servers(page),
+        lambda: fit_spreads_zones(page),
         lambda: zones_tier_per_zone(page),
         lambda: zones_back_to_one(page),
         lambda: zones_two_servers(page),
