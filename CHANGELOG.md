@@ -23,6 +23,11 @@ are called out explicitly.
   disk bars count the dedicated pools, the masters they bring in and
   Dashboards' memory × replicas; the Capacity screen's "how many more fit"
   estimate counts a Dashboards pod per deployment.
+  On a live deployment the Config tab adds, resizes and removes the ML and
+  coordinating pools and sizes Dashboards (the save's confirm names a pool
+  it removes); a save that takes the deployment
+  above 5 nodes without dedicated masters says they are recommended (adding
+  them to a running deployment comes with #294).
 
 - **CPU per pool on a live deployment** (ADR-077 amendment 3). The Config tab
   lists every pool and Dashboards with its nodes, memory, disk and CPU; the

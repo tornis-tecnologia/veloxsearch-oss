@@ -390,6 +390,9 @@ function adaptDeployment(cs) {
     pools: Array.isArray(cs.pools) ? cs.pools : [],
     dashboards_cpu: cs.dashboards_cpu || "",
     dashboards_cpu_limit: cs.dashboards_cpu_limit || "",
+    // ADR-077 am. 4: Dashboards' memory limit and the replicas asked for.
+    dashboards_memory: cs.dashboards_memory || "",
+    dashboards_replicas: cs.dashboards_replicas || 1,
     nodes_ready: cs.nodes_ready ?? 0,
     nodes_desired: cs.nodes_desired || cs.replicas || 0,
     mem: cs.memory || "",
