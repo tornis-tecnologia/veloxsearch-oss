@@ -321,19 +321,22 @@ Dashboards' memory was a literal (512Mi request / 1Gi limit). Decisions:
    removed pool is drained by the operator (`smartScaler`) — fast, no shards
    — and its PVCs stay behind; re-adding it reuses them. An edit the
    deployment cannot take (another pool, a pool it lacks, a CPU named for a
-   pool it lacks, a disk shrink) is a `topology::PoolEditError`: a 400, like
-   the fit's refusal.
+   pool it neither has nor adds in the same save, a disk shrink) is a
+   `topology::PoolEditError`: a 400, like the fit's refusal.
 5. **Dashboards' memory is one number** (request = limit, ADR-035), 1Gi on a
    new deployment, at least 512Mi; a CR keeps what it carries until memory is
    named, and one without any reads as 512Mi / 1Gi. **Its replicas (1–3)**
    live on the annotation `veloxsearch.ai/dashboards-replicas` (absent = 1),
    because `spec.dashboards.replicas` is 0 while the first-boot or
    remediation hold (ADR-063) is on: the hold's release starts the desired
-   count instead of 1, and a save writes it only when no hold is on. The fit
-   counts every desired Dashboards pod, at its CPU and memory, on a create and
-   whenever its CPU, memory or replicas change (its Deployment surges: nothing
-   given back). The status carries `dashboards_memory` and
-   `dashboards_replicas`.
+   count instead of 1 (and clearing a stale hold raises replicas below it,
+   never lowers them), and a save writes it only when no hold is on and
+   someone asked for a count — a CR nobody sized keeps the replicas it
+   stores. The fit counts every Dashboards pod that runs, at its CPU and
+   memory, on a create and whenever its CPU or memory changes (its
+   Deployment surges: nothing given back); a replica change at the same size
+   counts only the replicas it adds. The status carries `dashboards_memory`
+   and `dashboards_replicas`.
 6. **The wizard** adds two collapsed cards after the tier cards (machine
    learning, coordinating) and memory / replicas on the Dashboards line; the
    masters line, the fit and the field checks include them.
