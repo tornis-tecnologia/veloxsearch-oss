@@ -3333,6 +3333,31 @@ pub struct Status {
     /// record — which is all of them until something defers work. Derived from
     /// the CR we already read, so it costs no extra call.
     pub provisioning: crate::provisioning::ProvisioningState,
+    /// Every pool the CR has, with its CPU ([`pool_status`], ADR-077 am. 3).
+    pub pools: Vec<crate::api::PoolStatus>,
+    /// `spec.dashboards`' CPU request / limit, "" when it carries none.
+    pub dashboards_cpu: String,
+    pub dashboards_cpu_limit: String,
+}
+
+/// The pools a CR has, as the Config tab lists them (ADR-077 amendment 3),
+/// in render order. Empty when the pools cannot be read — a status reader
+/// shows what it can and never fails; the save path refuses such a CR itself.
+fn pool_status(data: &serde_json::Value) -> Vec<crate::api::PoolStatus> {
+    let Ok(Some(t)) = crate::topology::Topology::from_cr(data) else {
+        return Vec::new();
+    };
+    t.pools()
+        .iter()
+        .map(|p| crate::api::PoolStatus {
+            name: p.kind.component().to_string(),
+            replicas: p.replicas,
+            memory: p.memory.clone(),
+            disk: p.disk.clone(),
+            cpu: p.cpu_request.clone(),
+            cpu_limit: p.cpu_limit.clone(),
+        })
+        .collect()
 }
 
 /// The node pair's three counts summed over every pool's StatefulSet:
@@ -3745,6 +3770,7 @@ async fn status_from(
         None
     };
 
+    let dashboards_cpu = dashboards_cpu_of(&obj.data).unwrap_or_default();
     Status {
         name,
         phase,
@@ -3787,6 +3813,9 @@ async fn status_from(
         snapshot,
         activity,
         provisioning,
+        pools: pool_status(&obj.data),
+        dashboards_cpu: dashboards_cpu.0,
+        dashboards_cpu_limit: dashboards_cpu.1,
     }
 }
 
@@ -11354,5 +11383,55 @@ mod tests {
         assert_eq!(spec["resources"]["requests"]["cpu"], "300m");
         assert_eq!(spec["resources"]["limits"]["cpu"], "600m");
         assert_eq!(spec["resources"]["requests"]["memory"], "512Mi");
+    }
+
+    #[test]
+    fn status_lists_every_pool_with_its_cpu() {
+        let cr = serde_json::json!({ "spec": {
+            "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")),
+            "nodePools": [
+                { "component": "nodes", "replicas": 3, "diskSize": "10Gi", "roles": ["data"],
+                  "resources": { "requests": { "memory": "4Gi", "cpu": "1" }, "limits": { "memory": "4Gi", "cpu": "2" } } },
+                { "component": "warm", "replicas": 2, "diskSize": "256Gi", "roles": ["data"],
+                  "resources": { "requests": { "memory": "2Gi", "cpu": "500m" }, "limits": { "memory": "2Gi", "cpu": "2" } } }
+            ]
+        }});
+        let pools = pool_status(&cr);
+        let row = |p: &crate::api::PoolStatus| {
+            (
+                p.name.clone(),
+                p.replicas,
+                p.memory.clone(),
+                p.disk.clone(),
+                p.cpu.clone(),
+                p.cpu_limit.clone(),
+            )
+        };
+        assert_eq!(
+            pools.iter().map(row).collect::<Vec<_>>(),
+            vec![
+                (
+                    "nodes".into(),
+                    3,
+                    "4Gi".into(),
+                    "10Gi".into(),
+                    "1".into(),
+                    "2".into()
+                ),
+                (
+                    "warm".into(),
+                    2,
+                    "2Gi".into(),
+                    "256Gi".into(),
+                    "500m".into(),
+                    "2".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            dashboards_cpu_of(&cr),
+            Some(("200m".to_string(), "500m".to_string()))
+        );
+        assert!(pool_status(&serde_json::json!({ "spec": {} })).is_empty());
     }
 }

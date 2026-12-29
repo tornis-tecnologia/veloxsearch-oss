@@ -385,6 +385,11 @@ function adaptDeployment(cs) {
     // (ADR-077). Not `node_count`: on a deployment with more than one pool
     // that is every pool's sum, and sending it would scale `nodes` to it.
     hot_replicas: cs.replicas || 0,
+    // Every node pool with its size and CPU, and Dashboards' CPU — the Config
+    // tab's resources table (ADR-077 am. 3). [] / "" from an older server.
+    pools: Array.isArray(cs.pools) ? cs.pools : [],
+    dashboards_cpu: cs.dashboards_cpu || "",
+    dashboards_cpu_limit: cs.dashboards_cpu_limit || "",
     nodes_ready: cs.nodes_ready ?? 0,
     nodes_desired: cs.nodes_desired || cs.replicas || 0,
     mem: cs.memory || "",
