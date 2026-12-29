@@ -172,22 +172,94 @@ def warm_ladder(page):
     ok("warm_ladder")
 
 
-def stale_hot_cpu(page):
-    """A CPU typed in hot's Custom size must not ride along after a preset is
-    picked again (review finding)."""
+def hot_cpu_survives_preset(page):
+    """The CPU field is always open now (ADR-077 amendment 3): a CPU typed is
+    seen, so it is checked and it stays across a preset change."""
     open_wizard(page)
     next_step(page)
     tid(page, "tier-add-warm").click()
     tid(page, "tier-hot-size").select_option("custom")
     tid(page, "tier-hot-cpu").fill("100m")
+    if not tid(page, "wizard-next").is_disabled():
+        return fail("hot_cpu_survives_preset", "a CPU below the floor does not block Next")
+    tid(page, "tier-hot-cpu").fill("1")
     tid(page, "tier-hot-size").select_option("small")
-    if tid(page, "wizard-next").is_disabled():
-        return fail("stale_hot_cpu", "a hidden custom CPU still blocks Next")
     body = submit(page)
     hot = (body.get("tiers") or {}).get("hot") or {}
-    if hot.get("cpu") is not None:
-        return fail("stale_hot_cpu", f"hidden custom CPU sent: {hot.get('cpu')!r}")
-    ok("stale_hot_cpu")
+    if hot.get("cpu") is not None or (body.get("cpu") or {}).get("nodes") != "1":
+        return fail("hot_cpu_survives_preset", f"tiers.hot.cpu={hot.get('cpu')!r} cpu={body.get('cpu')!r}")
+    ok("hot_cpu_survives_preset")
+
+
+def cpu_hot_preset_open(page):
+    open_wizard(page)
+    next_step(page)
+    field = tid(page, "tier-hot-cpu")
+    if not field.is_visible():
+        return fail("cpu_hot_preset_open", "no CPU field on the small preset")
+    if field.get_attribute("placeholder") != "500m":
+        return fail("cpu_hot_preset_open", f"placeholder {field.get_attribute('placeholder')!r}")
+    body = submit(page)
+    if body.get("cpu") is not None:
+        return fail("cpu_hot_preset_open", f"an untouched create sent cpu={body.get('cpu')!r}")
+    ok("cpu_hot_preset_open")
+
+
+def cpu_payload_map(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-cpu").fill("2")
+    tid(page, "tier-add-warm").click()
+    tid(page, "tier-warm-cpu").fill("1")
+    tid(page, "cpu-dashboards").fill("300m")
+    body = submit(page)
+    hot = (body.get("tiers") or {}).get("hot") or {}
+    if body.get("cpu") != {"nodes": "2", "warm": "1", "dashboards": "300m"} or "cpu" in hot:
+        return fail("cpu_payload_map", f"cpu={body.get('cpu')!r} tiers.hot={hot!r}")
+    ok("cpu_payload_map")
+
+
+def cpu_comma_decimal(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-cpu").fill("1,5")
+    if tid(page, "wizard-next").is_disabled():
+        return fail("cpu_comma_decimal", "1,5 blocks Next")
+    body = submit(page)
+    if (body.get("cpu") or {}).get("nodes") != "1.5":
+        return fail("cpu_comma_decimal", f"cpu={body.get('cpu')!r}")
+    ok("cpu_comma_decimal")
+
+
+def cpu_floor_and_ceiling(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-cpu").fill("400m")
+    if not tid(page, "wizard-next").is_disabled():
+        return fail("cpu_floor_and_ceiling", "400m does not block Next")
+    tid(page, "tier-hot-cpu").fill("9")
+    if not tid(page, "wizard-next").is_disabled():
+        return fail("cpu_floor_and_ceiling", "9 vCPU on an 8 vCPU server does not block Next")
+    if tid(page, "cpu-err-ceiling").count() == 0:
+        return fail("cpu_floor_and_ceiling", "no ceiling message")
+    ok("cpu_floor_and_ceiling")
+
+
+def cpu_masters_dropped(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-add-warm").click()
+    tid(page, "tier-warm-per-zone").fill("3")
+    if not tid(page, "cpu-masters").is_visible():
+        return fail("cpu_masters_dropped", "no masters CPU at 6 nodes")
+    tid(page, "cpu-masters").fill("1")
+    tid(page, "tier-remove-warm").click()
+    if tid(page, "tier-masters").count():
+        return fail("cpu_masters_dropped", "masters still shown at 3 nodes")
+    body = submit(page)
+    if "masters" in (body.get("cpu") or {}):
+        return fail("cpu_masters_dropped", f"cpu={body.get('cpu')!r}")
+    ok("cpu_masters_dropped")
 
 
 def tiered_preset_cpu_total(page):
@@ -318,6 +390,7 @@ with sync_playwright() as p:
         except Exception:
             data = {}
         data["servers"] = servers["n"]
+        data["max_server_cpu_millis"] = 8000
         route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
 
     page.route("**/api/cluster_capacity", capacity)
@@ -341,7 +414,12 @@ with sync_playwright() as p:
         lambda: cold_without_warm(page),
         lambda: hot_only_masters(page),
         lambda: warm_ladder(page),
-        lambda: stale_hot_cpu(page),
+        lambda: hot_cpu_survives_preset(page),
+        lambda: cpu_hot_preset_open(page),
+        lambda: cpu_payload_map(page),
+        lambda: cpu_comma_decimal(page),
+        lambda: cpu_floor_and_ceiling(page),
+        lambda: cpu_masters_dropped(page),
         lambda: tiered_preset_cpu_total(page),
         lambda: zones_one_server(page),
         lambda: zones_three_servers(page),

@@ -16,11 +16,17 @@
    would. Until that answers, the fallback below (a copy of
    `tiers::defaults()`) keeps the form usable.
 
-   Sizes: hot picks one of the server's presets or "Custom" (memory, disk, the
-   extra settings and — tiered only — CPU). Warm and cold pick a rung of a
-   memory ladder whose disk is memory × the tier's default ratio, or "Custom"
-   (memory, disk up to the maximum ratio, CPU). CPU left empty is derived on
-   the server from memory; the placeholder shows what it will be.
+   Sizes: hot picks one of the server's presets or "Custom" (memory, disk and
+   the extra settings). Warm and cold pick a rung of a memory ladder whose disk
+   is memory × the tier's default ratio, or "Custom" (memory, disk up to the
+   maximum ratio).
+
+   CPU (ADR-077 amendment 3): every pool — hot, warm, cold, the dedicated
+   masters, Dashboards — has an always-open CPU field: the request, the limit
+   twice it. Blank is the suggestion, shown as the placeholder (a hot preset's
+   own CPU untiered, else derived from memory; Dashboards 250m); only typed
+   values travel, in `ClusterReq.cpu`, checked against the floors and the
+   largest server like `tiers::cpu_override`.
 
    Availability zones (ADR-077 amendment 2): on a cluster with 2 or more
    servers the admin picks how many servers the deployment spreads over (1 …
@@ -48,6 +54,7 @@ export const TIER_DEFAULTS_FALLBACK = {
     { tier: "cold", default_ratio: 512, max_ratio: 1500, min_nodes: 2, gb_per_vcpu: 16 },
   ],
   masters: { above: 5, count: 3, memory: "2Gi", disk: "5Gi", gb_per_vcpu: 4 },
+  dashboards: { cpu: "250m", min_cpu_millis: 100 },
 };
 
 /** The warm/cold size ladder: memory per node, GiB. */
@@ -74,8 +81,14 @@ function cpuQty(millis) {
   return millis % 1000 === 0 ? String(millis / 1000) : `${millis}m`;
 }
 
+/** A CPU as typed, ready for the server: trimmed, and a decimal comma (pt,
+ *  es: "1,5") read as the dot a quantity needs ("1.5"). */
+export function normCpu(q) {
+  return String(q ?? "").trim().replace(",", ".");
+}
+
 function cpuMillis(q) {
-  const s = String(q || "").trim();
+  const s = normCpu(q);
   if (!s) return null;
   if (/^\d+m$/.test(s)) return parseInt(s, 10);
   if (/^\d+(\.\d+)?$/.test(s)) return Math.round(parseFloat(s) * 1000);
@@ -90,9 +103,42 @@ export function derivedCpu(memory, gbPerVcpu, minMillis) {
 }
 
 /** The CPU limit a request implies (the server doubles the request). */
-function cpuLimit(request) {
+export function cpuLimit(request) {
   const m = cpuMillis(request);
   return m && !Number.isNaN(m) ? cpuQty(m * 2) : "";
+}
+
+/** The request of a hot size preset (`k8s::sizing`'s `cpu_req`): half the
+ *  limit `PRESET_CPU` holds. */
+export function presetRequest(size) {
+  const m = cpuMillis(PRESET_CPU[size]);
+  return m ? cpuQty(m / 2) : "";
+}
+
+/** Why a typed CPU is refused, "" when it is blank (the suggestion) or valid:
+ *  below the pool's floor, or above the largest server (`maxMillis`, 0 =
+ *  unknown) — the same rules as `tiers::cpu_override`. `kind` is "floor" or
+ *  "ceiling" so the view can tell them apart. */
+export function cpuError(value, minMillis, maxMillis, label, t) {
+  const m = cpuMillis(value);
+  if (m === null) return null;
+  if (Number.isNaN(m) || m < minMillis) return { kind: "floor", text: fill(t.tier_err_cpu, label, cpuQty(minMillis)) };
+  if (maxMillis > 0 && m > maxMillis) return { kind: "ceiling", text: fill(t.cpu_err_ceiling, label, cpuQty(maxMillis)) };
+  return null;
+}
+
+/** The `ClusterReq.cpu` map: only the CPUs typed (normalized), the masters'
+ *  only while the deployment gets them; `null` when none — an untouched
+ *  create sends today's body. `hot` is hot's CPU in effect when the server
+ *  would not derive it (see `CreateView`). */
+export function cpuPayload({ hot, tiers, masters, dashboards, showMasters }) {
+  const out = {};
+  const put = (k, v) => { const c = normCpu(v); if (c) out[k] = c; };
+  put("nodes", hot);
+  COLD_TIERS.forEach(t => tiers[t] && put(t, tiers[t].cpu));
+  if (showMasters) put("masters", masters);
+  put("dashboards", dashboards);
+  return Object.keys(out).length ? out : null;
 }
 
 function diskFor(memory, ratio) {
@@ -200,7 +246,7 @@ export function tierTotals(tiers, hot, defaults, zones = 1) {
  *  node floor always holds (ADR-016); its memory, RAM:disk and CPU rules only
  *  when a tier is added — an untiered create is sized as it always was. The
  *  floors are on the total (per zone × zones), as `api::parse_tiers` checks. */
-export function tierErrors(tiers, hot, defaults, t, zones = 1) {
+export function tierErrors(tiers, hot, defaults, t, zones = 1, maxCpu = 0) {
   const err = {};
   const tiered = isTiered(tiers);
   const check = (tier, row, sizeRules) => {
@@ -214,6 +260,10 @@ export function tierErrors(tiers, hot, defaults, t, zones = 1) {
         ? fill(t.tier_err_nodes_zone, label, r.min_nodes, perZoneDefault(r.min_nodes, zones), zones)
         : fill(t.tier_err_nodes, label, r.min_nodes);
     }
+    // The CPU field is always open (ADR-077 amendment 3): checked whenever
+    // something is typed, tiered or not.
+    const cpu = cpuError(row.cpu, defaults.min_cpu_millis, maxCpu, label, t);
+    if (cpu) err[`${tier}.${cpu.kind === "ceiling" ? "cpu_max" : "cpu"}`] = cpu.text;
     if (!sizeRules) return;
     const mem = qtyBytes(row.memory);
     if (!mem || mem < GiB || mem > 62 * GiB) err[`${tier}.memory`] = fill(t.tier_err_mem, label);
@@ -221,10 +271,6 @@ export function tierErrors(tiers, hot, defaults, t, zones = 1) {
     if (!disk) err[`${tier}.disk`] = fill(t.tier_err_disk_bad, label);
     else if (mem && Math.floor(disk / MiB) > Math.floor(mem / MiB) * r.max_ratio) {
       err[`${tier}.disk`] = fill(t.tier_err_disk, label, r.max_ratio, `${Math.floor((mem / GiB) * r.max_ratio)}Gi`);
-    }
-    const cpu = cpuMillis(row.cpu);
-    if (cpu !== null && (Number.isNaN(cpu) || cpu < defaults.min_cpu_millis)) {
-      err[`${tier}.cpu`] = fill(t.tier_err_cpu, label, cpuQty(defaults.min_cpu_millis));
     }
   };
   check("hot", hot, tiered);
@@ -243,7 +289,6 @@ export function tierErrors(tiers, hot, defaults, t, zones = 1) {
 export function tiersPayload(tiers, hot) {
   const row = r => ({
     nodes: int(r.nodes), memory: String(r.memory).trim(), disk: String(r.disk).trim(),
-    cpu: String(r.cpu || "").trim() || null,
   });
   const out = { hot: row(hot), days: { hot: int(tiers.days.hot) } };
   COLD_TIERS.forEach(t => {
@@ -267,8 +312,22 @@ export function tierLines(tiers, hot, defaults, lang, zones = 1) {
 }
 
 function Err({ errors, keys }) {
-  const msgs = keys.map(k => errors[k]).filter(Boolean);
-  return msgs.map(e => <div key={e} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}>{e}</div>);
+  return keys.filter(k => errors[k]).map(k => (
+    <div key={k} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}
+      data-testid={k.endsWith(".cpu_max") ? "cpu-err-ceiling" : undefined}>{errors[k]}</div>
+  ));
+}
+
+/** The CPU input every pool card carries (ADR-077 amendment 3): blank = the
+ *  suggestion, shown as the placeholder; the limit in effect beside it. */
+function CpuField({ id, testid, value, suggestion, onChange, invalid, t }) {
+  const limit = cpuLimit(normCpu(value) || suggestion);
+  return (
+    <Field label={t.cpu_label} hint={limit ? fill(t.cpu_limit_fact, limit) : undefined} htmlFor={id}>
+      <input id={id} className={`input mono${invalid ? " invalid" : ""}`} data-testid={testid} inputMode="decimal"
+        placeholder={suggestion} value={value} onChange={e => onChange(e.target.value)} />
+    </Field>
+  );
 }
 
 /** "Total: 15 GB disk · 6 GB RAM · up to 3 vCPU · 3 nodes". `cpu` is one
@@ -307,11 +366,12 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, zone
   const r = rule(defaults, "hot");
   const preset = k => presets[k] || {};
   const option = k => fill(t.tier_option, fmtQty(preset(k).disk, lang), fmtQty(preset(k).mem, lang), PRESET_CPU[k] || "—");
-  const derived = derivedCpu(hot.memory, r.gb_per_vcpu, defaults.min_cpu_millis);
-  // Tiered, the server derives hot's CPU from memory unless one is typed
-  // (`api::parse_tiers`); untiered, it keeps the preset's (`k8s::sizing`).
-  const cpuShown = tiered ? cpuLimit((custom && hot.cpu.trim()) || derived)
-    : PRESET_CPU[custom ? hot.preset : hot.size] || "";
+  // The suggestion: tiered, the server derives hot's CPU from memory
+  // (`api::parse_tiers`); untiered, a preset keeps its own (`k8s::sizing`) and
+  // Custom follows the memory — `CreateView` sends that one, as the server
+  // would otherwise keep the preset's.
+  const suggestion = hotCpuSuggestion(hot, tiered, defaults);
+  const cpuShown = cpuLimit(normCpu(hot.cpu) || suggestion);
   return (
     <div className="tier-card" data-testid="tier-card-hot">
       <div className="tier-card-head">
@@ -332,6 +392,8 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, zone
           <input id="tier-hot-per-zone" className={`input mono${errors["hot.nodes"] ? " invalid" : ""}`} inputMode="numeric"
             data-testid="tier-hot-per-zone" value={hot.nodes} onChange={e => onHot({ nodes: e.target.value })} />
         </Field>
+        <CpuField id="tier-hot-cpu" testid="tier-hot-cpu" value={hot.cpu} suggestion={suggestion}
+          onChange={cpu => onHot({ cpu })} invalid={errors["hot.cpu"] || errors["hot.cpu_max"]} t={t} />
         {tiered && <DaysField tier="hot" tiers={tiers} onChange={onTiers} errors={errors} t={t} />}
       </div>
       {!custom && fit && int(hot.nodes) * zones === 3 && (
@@ -349,12 +411,6 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, zone
             <input id="create-disk" className={`input mono${errors["hot.disk"] ? " invalid" : ""}`} value={hot.disk}
               title={tiered ? fill(t.tier_disk_tip, r.max_ratio) : undefined} onChange={e => onHot({ disk: e.target.value })} />
           </Field>
-          {tiered && (
-            <Field label="CPU" htmlFor="tier-hot-cpu">
-              <input id="tier-hot-cpu" className={`input mono${errors["hot.cpu"] ? " invalid" : ""}`} data-testid="tier-hot-cpu"
-                placeholder={derived} value={hot.cpu} onChange={e => onHot({ cpu: e.target.value })} />
-            </Field>
-          )}
           <div className="fact">{t.jvm}: <b>{fmtQty(hot.heap, lang)}</b></div>
           <div style={{ gridColumn: "1 / -1" }}>
             <Field label={t.extra} hint={t.extra_hint} htmlFor="create-extra">
@@ -365,7 +421,7 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, zone
         </div>
       )}
       <TotalLine tier="hot" row={hot} cpu={cpuShown} zones={zones} lang={lang} t={t} />
-      <Err errors={errors} keys={["hot.nodes", "hot.memory", "hot.disk", "hot.cpu"]} />
+      <Err errors={errors} keys={["hot.nodes", "hot.memory", "hot.disk", "hot.cpu", "hot.cpu_max"]} />
     </div>
   );
 }
@@ -402,7 +458,7 @@ export function TierCard({ tier, tiers, onChange, zones = 1, defaults, errors, l
   const set = patch => onChange({ ...tiers, [tier]: { ...row, ...patch } });
   const pick = size => size === CUSTOM
     ? set({ size })
-    : set({ size, memory: size, disk: diskFor(size, r.default_ratio), cpu: "" });
+    : set({ size, memory: size, disk: diskFor(size, r.default_ratio) });
   const derived = derivedCpu(row.memory, r.gb_per_vcpu, defaults.min_cpu_millis);
   const nodes = row.nodes ?? perZoneDefault(r.min_nodes, zones);
   const rung = gib => {
@@ -425,6 +481,8 @@ export function TierCard({ tier, tiers, onChange, zones = 1, defaults, errors, l
           <input id={`tier-${tier}-per-zone`} className={`input mono${errors[`${tier}.nodes`] ? " invalid" : ""}`}
             inputMode="numeric" data-testid={`tier-${tier}-per-zone`} value={nodes} onChange={e => set({ nodes: e.target.value })} />
         </Field>
+        <CpuField id={`tier-${tier}-cpu`} testid={`tier-${tier}-cpu`} value={row.cpu} suggestion={derived}
+          onChange={cpu => set({ cpu })} invalid={errors[`${tier}.cpu`] || errors[`${tier}.cpu_max`]} t={t} />
         <DaysField tier={tier} tiers={tiers} onChange={onChange} errors={errors} t={t} />
       </div>
       {row.size === CUSTOM && (
@@ -438,14 +496,10 @@ export function TierCard({ tier, tiers, onChange, zones = 1, defaults, errors, l
               data-testid={`tier-${tier}-disk`} title={fill(t.tier_disk_tip, r.max_ratio)} value={row.disk}
               onChange={e => set({ disk: e.target.value })} />
           </Field>
-          <Field label="CPU" htmlFor={`tier-${tier}-cpu`}>
-            <input id={`tier-${tier}-cpu`} className={`input mono${errors[`${tier}.cpu`] ? " invalid" : ""}`}
-              data-testid={`tier-${tier}-cpu`} placeholder={derived} value={row.cpu} onChange={e => set({ cpu: e.target.value })} />
-          </Field>
         </div>
       )}
-      <TotalLine tier={tier} row={{ ...row, nodes }} cpu={cpuLimit(row.cpu.trim() || derived)} zones={zones} lang={lang} t={t} />
-      <Err errors={errors} keys={[`${tier}.nodes`, `${tier}.memory`, `${tier}.disk`, `${tier}.cpu`]} />
+      <TotalLine tier={tier} row={{ ...row, nodes }} cpu={cpuLimit(normCpu(row.cpu) || derived)} zones={zones} lang={lang} t={t} />
+      <Err errors={errors} keys={[`${tier}.nodes`, `${tier}.memory`, `${tier}.disk`, `${tier}.cpu`, `${tier}.cpu_max`]} />
     </div>
   );
 }
@@ -472,15 +526,64 @@ export function ZoneChoice({ offered, servers, zones, onZones, lang }) {
   );
 }
 
-/** The dedicated masters, shown by themselves when the rule applies. */
-export function MastersLine({ defaults, lang }) {
+/** The CPU of the dedicated masters, as `topology::masters_pool` derives it. */
+export function mastersCpuSuggestion(defaults) {
+  return derivedCpu(defaults.masters.memory, defaults.masters.gb_per_vcpu, defaults.min_cpu_millis);
+}
+
+/** Hot's suggested CPU request: tiered, or Custom, from its memory; a preset
+ *  untiered keeps the preset's own. */
+export function hotCpuSuggestion(hot, tiered, defaults) {
+  const r = rule(defaults, "hot");
+  return tiered || hot.size === CUSTOM
+    ? derivedCpu(hot.memory, r.gb_per_vcpu, defaults.min_cpu_millis)
+    : presetRequest(hot.size);
+}
+
+/** The dedicated masters, shown by themselves when the rule applies, with
+ *  their CPU (ADR-077 amendment 3). */
+export function MastersLine({ defaults, cpu = "", onCpu = () => {}, errors = {}, lang }) {
   const t = STR[lang];
   const m = defaults.masters;
   return (
-    <p className="hint tier-line" data-testid="tier-masters" title={fill(t.tier_masters, m.count, fmtQty(m.memory, lang), m.above)}>
-      {fill(t.tier_masters_line, m.count, fmtQty(m.memory, lang), fmtQty(m.disk, lang))}
-    </p>
+    <div className="tier-line" data-testid="tier-masters">
+      <p className="hint" title={fill(t.tier_masters, m.count, fmtQty(m.memory, lang), m.above)}>
+        {fill(t.tier_masters_line, m.count, fmtQty(m.memory, lang), fmtQty(m.disk, lang))}
+      </p>
+      <div className="tier-card-grid">
+        <CpuField id="cpu-masters" testid="cpu-masters" value={cpu} suggestion={mastersCpuSuggestion(defaults)}
+          onChange={onCpu} invalid={errors["masters.cpu"] || errors["masters.cpu_max"]} t={t} />
+      </div>
+      <Err errors={errors} keys={["masters.cpu", "masters.cpu_max"]} />
+    </div>
   );
+}
+
+/** Dashboards, which every deployment gets, with its CPU (amendment 3). */
+export function DashboardsLine({ defaults, cpu = "", onCpu = () => {}, errors = {}, lang }) {
+  const t = STR[lang];
+  return (
+    <div className="tier-line" data-testid="tier-dashboards">
+      <p className="hint">{t.dashboards_line}</p>
+      <div className="tier-card-grid">
+        <CpuField id="cpu-dashboards" testid="cpu-dashboards" value={cpu} suggestion={defaults.dashboards.cpu}
+          onChange={onCpu} invalid={errors["dashboards.cpu"] || errors["dashboards.cpu_max"]} t={t} />
+      </div>
+      <Err errors={errors} keys={["dashboards.cpu", "dashboards.cpu_max"]} />
+    </div>
+  );
+}
+
+/** The masters' and Dashboards' CPU errors, keyed like `tierErrors`. */
+export function lineCpuErrors({ masters, dashboards, showMasters, defaults, maxCpu, t }) {
+  const err = {};
+  const put = (key, value, min, label) => {
+    const e = cpuError(value, min, maxCpu, label, t);
+    if (e) err[`${key}.${e.kind === "ceiling" ? "cpu_max" : "cpu"}`] = e.text;
+  };
+  if (showMasters) put("masters", masters, defaults.min_cpu_millis, t.tier_masters_label);
+  put("dashboards", dashboards, defaults.dashboards.min_cpu_millis, "Dashboards");
+  return err;
 }
 
 /** "Lifecycle: hot 3d → warm 7d → deleted (10 days)", or the days error. */
