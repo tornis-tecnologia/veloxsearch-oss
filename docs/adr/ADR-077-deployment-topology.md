@@ -210,3 +210,34 @@ no data and, from 3 servers, stops nothing.
    the zones of a live deployment is day-2 work (#293/#294); a later save that
    changes the hot node count need not be a multiple of the zones — the spread
    still holds.
+
+## Amendment 3 — CPU per pool (issue to be opened with the PR)
+
+Every pool's CPU is the operator's to choose, at create and on a live
+deployment: the console suggests a value and leaves the field open.
+
+1. **One number per pool: the CPU request; the limit is twice it.** The rule
+   the tiers already used (amendment 1), now the only one. Rejected: a
+   request and a limit field (twice the inputs, and pairs to refuse), and
+   request = limit (Guaranteed CPU like memory — pods lose today's burst and
+   the cluster packs fewer).
+2. **One map, `ClusterReq.cpu`**, keyed by pool component (`nodes`, `warm`,
+   `cold`, `masters`, …) or `dashboards`, carries the CPU through the same
+   apply as everything else (`nodePools` is atomic). Create and save alike.
+   Checked in pure code (`tiers::parse_cpu`): unknown key → 400; floors 500m
+   for an OpenSearch pool, 100m for Dashboards; and, for an admin, a request
+   above the largest schedulable server's allocatable CPU
+   (`capacity::max_server_cpu`) is refused — that pod never schedules and a
+   rolling restart would stall on it. When the servers cannot be listed the
+   ceiling is skipped, not the request failed. A tenant is never checked
+   against the cluster's servers (ADR-044, as in amendment 2). A known pool
+   the deployment does not have is refused by `Topology::with_cpu` before
+   anything is written.
+3. **Suggestions**: a hot size preset keeps its own CPU when untiered
+   (small 500m, medium/large 1 — an untouched create is byte-identical);
+   hot Custom, tiered hot, warm, cold and masters follow memory
+   (`tiers::cpu_for`); Dashboards 250m (limit 500m, the limit it always had).
+   A blank field sends nothing.
+4. **Dashboards' CPU is carried.** An existing CR keeps the CPU its
+   `spec.dashboards` carries (the `200m`/`500m` every earlier version wrote);
+   only a new deployment gets the 250m default, and only a named CPU moves it.

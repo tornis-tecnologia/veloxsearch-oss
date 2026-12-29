@@ -9,6 +9,16 @@ are called out explicitly.
 ## [Unreleased]
 
 ### Added
+- **CPU per pool at create** (ADR-077 amendment 3). Every pool the wizard
+  creates — hot (preset or custom, tiered or not), warm, cold, the dedicated
+  masters and Dashboards — has a CPU field that is always open: blank takes
+  the suggestion shown (a preset's own CPU, else 1 vCPU per 4 / 8 / 16 GB of
+  memory; Dashboards 250m), and what is typed is the request, with the limit
+  twice it. At least 500m (100m for Dashboards), and not more than the
+  largest server has. `POST /api/create_cluster` and `/api/save_cluster`
+  take a `cpu` map; `GET /api/cluster_capacity` gains
+  `max_server_cpu_millis`, `GET /api/tier_defaults` gains `dashboards`.
+  Existing deployments keep their Dashboards CPU.
 - **Availability zones at create** (ADR-077 amendment 2). On a cluster with 2
   or more servers, the console admin picks in the wizard how many servers a
   deployment spreads over (1 to 3; 3 by default from 3 servers). Node counts
