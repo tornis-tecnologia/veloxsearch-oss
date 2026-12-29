@@ -942,6 +942,10 @@ pub struct CreateOverrides {
     /// amendment 2), already checked by `api::zones_check`; 0 or 1 = none. A
     /// save's value is ignored: the CR's own spread says how many it has.
     pub zones: u32,
+    /// The CPU of the pools (and Dashboards) the request names (ADR-077
+    /// amendment 3), already checked by `tiers::parse_cpu`. Create and save
+    /// alike; a pool not named keeps its suggested (create) or read (save) CPU.
+    pub cpu: crate::tiers::CpuMap,
 }
 
 /// The zones an apply renders for: a new deployment's request, or what an
@@ -1066,6 +1070,12 @@ pub async fn create_cluster(
         .transpose()
         .context("reading the deployment's node pools")?
         .flatten();
+    // A save naming the CPU of a pool this deployment does not have is
+    // refused here, before anything is written (ADR-077 amendment 3). A
+    // create learns its pools only below; its rollback covers that refusal.
+    if let Some(t) = &existing_topology {
+        t.clone().with_cpu(&ov.cpu)?;
+    }
     // Storage-ready gate (#14, ADR-031/043, flexible per ADR-061): the node
     // pool below claims a PVC, so never provision without usable storage. On
     // a cluster whose default SC is usable (Longhorn, foreign CSI, or
@@ -1263,10 +1273,19 @@ pub async fn create_cluster(
                 .with_zones(zones, name)
         }
     };
+    // ADR-077 amendment 3: the CPU the request names wins over the tier's or
+    // the preset's — applied last, so it also overrides `TierReq.cpu`.
+    let topology = topology.with_cpu(&ov.cpu)?;
+    let (dash_cpu, dash_cpu_limit) =
+        dashboards_cpu_for_apply(existing.as_ref().map(|o| &o.data), &ov.cpu);
     let mut spec = cluster_spec(
         name,
         general,
-        dashboards_spec(&dash_version, dashboards_replicas, ("200m", "500m")),
+        dashboards_spec(
+            &dash_version,
+            dashboards_replicas,
+            (&dash_cpu, &dash_cpu_limit),
+        ),
         topology.render(&node_persistence(longhorn_sc)),
     );
     carry_restart_stamps(&mut spec, existing.as_ref().map(|o| &o.data));

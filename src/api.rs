@@ -881,6 +881,13 @@ mod server {
         /// the CR's hot pool on every save, so a save cannot move it.
         #[serde(default)]
         pub zones: Option<u32>,
+        /// A CPU request per pool (ADR-077 amendment 3), keyed by component
+        /// (`nodes`, `warm`, `cold`, `masters`, …) or `dashboards`; the limit
+        /// is twice it. Create and save alike: a save changes the CPU of the
+        /// pools named here and nothing else. `None` = every pool keeps its
+        /// suggested (create) or current (save) CPU.
+        #[serde(default)]
+        pub cpu: Option<std::collections::BTreeMap<String, String>>,
     }
 
     /// The wizard's data tiers: hot, the warm and/or cold it adds, and the
@@ -1332,6 +1339,46 @@ mod server {
         }
     }
 
+    /// The CPU ceiling a create or save checks against (ADR-077 amendment 3):
+    /// the largest server's CPU, but only for an admin who typed a CPU (a
+    /// tenant never costs a cluster-wide listing), and only when that listing
+    /// worked — a capacity read that failed skips the ceiling rather than
+    /// failing the request: the scheduler still refuses what cannot fit.
+    pub fn cpu_ceiling(
+        admin: bool,
+        typed: bool,
+        listed: Option<anyhow::Result<u64>>,
+    ) -> Option<u64> {
+        if !admin || !typed {
+            return None;
+        }
+        match listed? {
+            Ok(max) if max > 0 => Some(max),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!("CPU ceiling skipped: could not read the servers' CPU: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// The request's `cpu` map, checked (floors, the ceiling, unknown keys →
+    /// 400). The servers are listed only when [`cpu_ceiling`] can use them.
+    async fn cpu_of_request(
+        scope: &Scope,
+        cpu: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<crate::tiers::CpuMap, ApiError> {
+        let cpu = cpu.unwrap_or_default();
+        let typed = cpu.values().any(|v| !v.trim().is_empty());
+        let listed = if scope.is_admin() && typed {
+            Some(crate::capacity::cluster_max_server_cpu().await)
+        } else {
+            None
+        };
+        crate::tiers::parse_cpu(&cpu, cpu_ceiling(scope.is_admin(), typed, listed))
+            .map_err(ApiError::bad_request)
+    }
+
     /// The part of [`zones_check`] that needs no cluster call: `Ok(true)` =
     /// an admin asks for 2 or 3 zones, so the servers must be counted. A
     /// tenant is refused here, before the cluster-wide node listing — a
@@ -1515,6 +1562,8 @@ mod server {
             tiers: None,
             // Set by the create handler only (ADR-077 amendment 2).
             zones: 1,
+            // Set by both handlers from the request's `cpu` map (amendment 3).
+            cpu: crate::tiers::CpuMap::new(),
         })
     }
 
@@ -2041,6 +2090,8 @@ mod server {
         let zones =
             zones_check(req.zones, servers, scope.is_admin()).map_err(ApiError::bad_request)?;
         ov.zones = zones;
+        // ADR-077 amendment 3: a CPU per pool, checked before anything exists.
+        ov.cpu = cpu_of_request(&scope, req.cpu.clone()).await?;
         // ADR-077 amendment 1: data tiers, checked before anything exists. The
         // lifecycle's total is the retention, so a different retention in the
         // same request is a contradiction, not a choice.
@@ -2157,6 +2208,9 @@ mod server {
         if purpose == "search" {
             ov.monitors.clear();
         }
+        // ADR-077 amendment 3: the CPU of the pools the form changed, and
+        // only those; every other pool keeps its CPU as read.
+        ov.cpu = cpu_of_request(&scope, req.cpu.clone()).await?;
         // ADR-062: a save keeps the deployment's retention — except when it
         // changes the purpose, whose default is what the user just picked.
         let before = crate::k8s::retention_of(&dep)
@@ -4158,6 +4212,32 @@ mod server {
                 .unwrap_err()
                 .contains("administrator"));
             assert_eq!(zones_check(Some(1), 3, false), Ok(1));
+        }
+
+        #[test]
+        fn cpu_ceiling_skipped_when_capacity_unknown() {
+            assert_eq!(
+                cpu_ceiling(true, true, Some(Err(anyhow::anyhow!("x")))),
+                None
+            );
+            assert_eq!(cpu_ceiling(true, true, Some(Ok(8000))), Some(8000));
+            assert_eq!(cpu_ceiling(false, true, None), None);
+            assert_eq!(cpu_ceiling(true, false, None), None);
+            assert_eq!(cpu_ceiling(true, true, Some(Ok(0))), None);
+        }
+
+        #[test]
+        fn cluster_req_reads_a_cpu_map() {
+            let base = serde_json::json!({
+                "name": "x", "size": "small", "purpose": "observability",
+                "nodes": "", "memory": "", "disk": "", "config": "",
+            });
+            let mut with = base.clone();
+            with["cpu"] = serde_json::json!({ "nodes": "2" });
+            let req: ClusterReq = serde_json::from_value(with).unwrap();
+            assert_eq!(req.cpu.unwrap()["nodes"], "2");
+            let req: ClusterReq = serde_json::from_value(base).unwrap();
+            assert!(req.cpu.is_none());
         }
 
         /// A tenant, a zero or more than 3 is refused before the servers are
