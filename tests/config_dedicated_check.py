@@ -7,8 +7,9 @@ deployment (ADR-077 amendment 4) — the Config tab.
 Creates a throwaway hot-only `search` deployment through the API, waits for it
 to settle, then drives its Configuration tab:
 
-  cfg_add_ml                  "add" machine learning with its defaults, save:
-                              the deployment has an `ml` pool, 1 x 4Gi
+  cfg_add_ml                  "add" machine learning with its defaults and a
+                              CPU typed (2), save: the deployment has an `ml`
+                              pool, 1 x 4Gi at CPU 2
   cfg_resize_ml_memory        ML memory 6Gi, save: ML runs 6Gi with the CPU
                               that follows it (3), and no hot pod restarted
   cfg_ml_disk_never_shrinks   ML disk 10Gi (from 20Gi): an error, Save disabled
@@ -16,7 +17,9 @@ to settle, then drives its Configuration tab:
                               reports 2Gi
   cfg_masters_hint            coordinating added with 3 nodes (3 hot + 1 ML +
                               3 > 5, no masters): the hint shows; discarded
-  cfg_remove_ml               remove ML, save: the pool is gone
+  cfg_remove_confirm          remove ML, save: the confirm names the pool
+                              that goes
+  cfg_remove_ml               ... confirmed: the pool is gone
 
 The deployment is deleted at the end, also on failure.
 
@@ -98,12 +101,16 @@ def open_config(page, name):
     tid(page, "pool-cpu-nodes").wait_for(timeout=30000)
 
 
+def text_of(page, testid):
+    return tid(page, testid).inner_text() if tid(page, testid).count() else ""
+
+
 def save_and_confirm(page):
     tid(page, "edit-save").click()
     tid(page, "edit-confirm").wait_for(timeout=10000)
-    pools = tid(page, "confirm-restart-pools").inner_text() if tid(page, "confirm-restart-pools").count() else ""
+    shown = {"restart": text_of(page, "confirm-restart-pools"), "remove": text_of(page, "confirm-remove-pools")}
     tid(page, "edit-confirm").click()
-    return pools
+    return shown
 
 
 def pool(st, name):
@@ -129,11 +136,13 @@ def wait_for(session, name, cond, timeout=900):
 def main(page, session, name):
     open_config(page, name)
     tid(page, "cfg-pool-add-ml").click()
+    # a CPU typed on the added row is that pool's CPU, not a refusal
+    tid(page, "pool-cpu-ml").fill("2")
     save_and_confirm(page)
     time.sleep(5)
     st = wait_settled(session, name)
     ml = pool(st, "ml")
-    if not ml or (ml["replicas"], ml["memory"]) != (1, "4Gi"):
+    if not ml or (ml["replicas"], ml["memory"], ml["cpu"]) != (1, "4Gi", "2"):
         return fail("cfg_add_ml", f"ml pool {ml}")
     ok("cfg_add_ml")
 
@@ -179,7 +188,11 @@ def main(page, session, name):
 
     open_config(page, name)
     tid(page, "cfg-pool-remove-ml").click()
-    save_and_confirm(page)
+    shown = save_and_confirm(page)
+    if "machine learning" not in shown["remove"].lower():
+        fail("cfg_remove_confirm", f"the confirm does not name the removed pool: {shown!r}")
+    else:
+        ok("cfg_remove_confirm")
     st = wait_for(session, name, lambda s: pool(s, "ml") is None, 600)
     if pool(st, "ml") is not None:
         fail("cfg_remove_ml", f"ml still there: {pool(st, 'ml')}")
