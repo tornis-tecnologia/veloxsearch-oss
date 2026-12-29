@@ -337,3 +337,15 @@ Dashboards' memory was a literal (512Mi request / 1Gi limit). Decisions:
 6. **The wizard** adds two collapsed cards after the tier cards (machine
    learning, coordinating) and memory / replicas on the Dashboards line; the
    masters line, the fit and the field checks include them.
+7. **The Config tab** edits them in place: an ML or coordinating row has
+   nodes, memory, disk and CPU fields (the CPU follows a memory edit, as the
+   hot one does) and a remove action; a pool the deployment lacks has an add
+   action that opens its row with the defaults; the Dashboards row edits
+   memory and replicas beside CPU. A dedicated disk below what the pool has is
+   refused in the form, every field is checked as the server checks it, and
+   the fit counts the pods the save starts (an added or resized pool's
+   replicas, giving back a resized one's current pods; Dashboards' desired
+   replicas when any of its fields changes). A save that takes the deployment
+   above 5 OpenSearch nodes without dedicated masters shows that dedicated
+   masters are recommended — and proceeds (decision 3). The body names only
+   the pools and Dashboards fields that change.

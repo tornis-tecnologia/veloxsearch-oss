@@ -20,6 +20,10 @@ are called out explicitly.
   the deployment list carries `dashboards_memory` and `dashboards_replicas`.
   New deployments' Dashboards reserve 1Gi (was 512Mi, with the same 1Gi
   limit); existing ones keep theirs until edited.
+  On a live deployment the Config tab adds, resizes and removes the ML and
+  coordinating pools and sizes Dashboards; a save that takes the deployment
+  above 5 nodes without dedicated masters says they are recommended (adding
+  them to a running deployment comes with #294).
 
 - **CPU per pool on a live deployment** (ADR-077 amendment 3). The Config tab
   lists every pool and Dashboards with its nodes, memory, disk and CPU; the
