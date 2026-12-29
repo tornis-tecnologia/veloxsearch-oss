@@ -21,7 +21,8 @@ are called out explicitly.
   New deployments' Dashboards reserve 1Gi (was 512Mi, with the same 1Gi
   limit); existing ones keep theirs until edited.
   On a live deployment the Config tab adds, resizes and removes the ML and
-  coordinating pools and sizes Dashboards; a save that takes the deployment
+  coordinating pools and sizes Dashboards (the save's confirm names a pool
+  it removes); a save that takes the deployment
   above 5 nodes without dedicated masters says they are recommended (adding
   them to a running deployment comes with #294).
 
