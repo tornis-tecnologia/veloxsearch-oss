@@ -1249,39 +1249,18 @@ pub async fn create_cluster(
     labels.insert(LABEL_SIZE.to_string(), size.to_string());
     labels.insert(LABEL_PURPOSE.to_string(), purpose.to_string());
 
-    // ADR-077: the form sizes the hot pool; every other pool the CR holds is
-    // restated as read. A new deployment (or a CR with no pools yet) gets the
-    // one-pool legacy topology, exactly what it rendered before.
-    // A tiered deployment's hot pool keeps the CPU it was created with (from
-    // its memory, ADR-077 amendment 1): the size preset is all the form knows,
-    // and restating it would restart every hot node on a no-change save.
-    // A memory change re-derives it from the new memory instead.
-    let keep_cpu = carried(crate::tiers::ANNOTATION).is_some();
     let before = existing_topology.clone();
-    let topology = match (existing_topology, &new_tiers) {
-        (Some(t), _) => {
-            let tier_cpu = keep_cpu
-                .then(|| crate::tiers::hot_cpu_on_save(&t.hot().memory, &mem))
-                .flatten();
-            let cpu = match (&tier_cpu, keep_cpu) {
-                (Some((r, l)), _) => Some((r.as_str(), l.as_str())),
-                (None, true) => None,
-                (None, false) => Some((s.cpu_req, s.cpu_lim)),
-            };
-            t.with_hot(replicas, &disk, &mem, cpu)
-        }
-        (None, Some((set, _))) => crate::topology::Topology::tiered(set).with_zones(zones, name),
-        // A hot-only create: the legacy pool up to 5 nodes, dedicated masters
-        // above (ADR-077 decision 6). A save never gets here, so an existing
-        // deployment never gains masters this way.
-        (None, None) => {
-            crate::topology::Topology::untiered(replicas, &disk, &mem, s.cpu_req, s.cpu_lim)
-                .with_zones(zones, name)
-        }
-    };
-    // ADR-077 amendment 3: the CPU the request names wins over the tier's or
-    // the preset's — applied last, so it also overrides `TierReq.cpu`.
-    let topology = topology.with_cpu(&ov.cpu)?;
+    let topology = topology_for_apply(
+        existing_topology,
+        new_tiers.as_ref().map(|(set, _)| set),
+        replicas,
+        &disk,
+        &mem,
+        (s.cpu_req, s.cpu_lim),
+        zones,
+        name,
+        &ov.cpu,
+    )?;
     let (dash_cpu, dash_cpu_limit) =
         dashboards_cpu_for_apply(existing.as_ref().map(|o| &o.data), &ov.cpu);
     // The fit (ADR-077 amendment 3): the pods this apply starts must fit
@@ -3376,6 +3355,31 @@ pub struct Status {
     /// record — which is all of them until something defers work. Derived from
     /// the CR we already read, so it costs no extra call.
     pub provisioning: crate::provisioning::ProvisioningState,
+    /// Every pool the CR has, with its CPU ([`pool_status`], ADR-077 am. 3).
+    pub pools: Vec<crate::api::PoolStatus>,
+    /// `spec.dashboards`' CPU request / limit, "" when it carries none.
+    pub dashboards_cpu: String,
+    pub dashboards_cpu_limit: String,
+}
+
+/// The pools a CR has, as the Config tab lists them (ADR-077 amendment 3),
+/// in render order. Empty when the pools cannot be read — a status reader
+/// shows what it can and never fails; the save path refuses such a CR itself.
+fn pool_status(data: &serde_json::Value) -> Vec<crate::api::PoolStatus> {
+    let Ok(Some(t)) = crate::topology::Topology::from_cr(data) else {
+        return Vec::new();
+    };
+    t.pools()
+        .iter()
+        .map(|p| crate::api::PoolStatus {
+            name: p.kind.component().to_string(),
+            replicas: p.replicas,
+            memory: p.memory.clone(),
+            disk: p.disk.clone(),
+            cpu: p.cpu_request.clone(),
+            cpu_limit: p.cpu_limit.clone(),
+        })
+        .collect()
 }
 
 /// The node pair's three counts summed over every pool's StatefulSet:
@@ -3788,6 +3792,7 @@ async fn status_from(
         None
     };
 
+    let dashboards_cpu = dashboards_cpu_of(&obj.data).unwrap_or_default();
     Status {
         name,
         phase,
@@ -3830,6 +3835,9 @@ async fn status_from(
         snapshot,
         activity,
         provisioning,
+        pools: pool_status(&obj.data),
+        dashboards_cpu: dashboards_cpu.0,
+        dashboards_cpu_limit: dashboards_cpu.1,
     }
 }
 
@@ -5457,6 +5465,38 @@ const OPERATOR_FINALIZER: &str = "Opensearch";
 /// covers a slow operator, and the sampler takes over after it.
 const HOLD_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 const HOLD_WATCH_POLLS: u32 = 90;
+
+/// The pools an apply writes (ADR-077). A save — a topology read off the CR —
+/// edits the hot pool's size and nothing else, every other pool restated as
+/// read. A new deployment gets its tiers, or the one-pool legacy topology up
+/// to 5 nodes (dedicated masters above, decision 6). Then the CPU the request
+/// names (amendment 3), applied last so it wins over a tier's or a preset's.
+#[allow(clippy::too_many_arguments)]
+fn topology_for_apply(
+    existing: Option<crate::topology::Topology>,
+    new_tiers: Option<&crate::topology::TierSet>,
+    replicas: u32,
+    disk: &str,
+    mem: &str,
+    sizing_cpu: (&str, &str),
+    zones: u32,
+    name: &str,
+    cpu: &crate::tiers::CpuMap,
+) -> Result<crate::topology::Topology> {
+    let topology = match (existing, new_tiers) {
+        // A save never rewrites a CPU it was not given (amendment 3): the
+        // Config form sends the hot CPU in `cpu` when it changes — following
+        // the preset or the memory there — so the size preset (all the form
+        // otherwise knows) cannot restart every hot node on a no-change save.
+        (Some(t), _) => t.with_hot(replicas, disk, mem, None),
+        (None, Some(set)) => crate::topology::Topology::tiered(set).with_zones(zones, name),
+        (None, None) => {
+            crate::topology::Topology::untiered(replicas, disk, mem, sizing_cpu.0, sizing_cpu.1)
+                .with_zones(zones, name)
+        }
+    };
+    topology.with_cpu(cpu)
+}
 
 /// `spec.dashboards` as `create_cluster` applies it. Pure, so the rendering
 /// is testable without a cluster.
@@ -11466,5 +11506,161 @@ mod tests {
         assert_eq!(spec["resources"]["requests"]["cpu"], "300m");
         assert_eq!(spec["resources"]["limits"]["cpu"], "600m");
         assert_eq!(spec["resources"]["requests"]["memory"], "512Mi");
+    }
+
+    #[test]
+    fn status_lists_every_pool_with_its_cpu() {
+        let cr = serde_json::json!({ "spec": {
+            "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")),
+            "nodePools": [
+                { "component": "nodes", "replicas": 3, "diskSize": "10Gi", "roles": ["data"],
+                  "resources": { "requests": { "memory": "4Gi", "cpu": "1" }, "limits": { "memory": "4Gi", "cpu": "2" } } },
+                { "component": "warm", "replicas": 2, "diskSize": "256Gi", "roles": ["data"],
+                  "resources": { "requests": { "memory": "2Gi", "cpu": "500m" }, "limits": { "memory": "2Gi", "cpu": "2" } } }
+            ]
+        }});
+        let pools = pool_status(&cr);
+        let row = |p: &crate::api::PoolStatus| {
+            (
+                p.name.clone(),
+                p.replicas,
+                p.memory.clone(),
+                p.disk.clone(),
+                p.cpu.clone(),
+                p.cpu_limit.clone(),
+            )
+        };
+        assert_eq!(
+            pools.iter().map(row).collect::<Vec<_>>(),
+            vec![
+                (
+                    "nodes".into(),
+                    3,
+                    "4Gi".into(),
+                    "10Gi".into(),
+                    "1".into(),
+                    "2".into()
+                ),
+                (
+                    "warm".into(),
+                    2,
+                    "2Gi".into(),
+                    "256Gi".into(),
+                    "500m".into(),
+                    "2".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            dashboards_cpu_of(&cr),
+            Some(("200m".to_string(), "500m".to_string()))
+        );
+        assert!(pool_status(&serde_json::json!({ "spec": {} })).is_empty());
+    }
+
+    fn cr_of(pools: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({ "spec": { "nodePools": pools } })
+    }
+
+    fn tiered_cr() -> serde_json::Value {
+        let tier = |nodes, memory: &str, disk: &str| crate::topology::TierSize {
+            nodes,
+            memory: memory.into(),
+            disk: disk.into(),
+            cpu: None,
+        };
+        cr_of(
+            crate::topology::Topology::tiered(&crate::topology::TierSet {
+                // 8Gi derives 2 / 4: not the large preset's 1 / 2, so a save
+                // that rewrote the hot CPU from the preset would show.
+                hot: tier(3, "8Gi", "128Gi"),
+                warm: Some(tier(3, "2Gi", "256Gi")),
+                cold: None,
+            })
+            .render(&node_persistence(true)),
+        )
+    }
+
+    fn save_of(
+        cr: &serde_json::Value,
+        replicas: u32,
+        disk: &str,
+        mem: &str,
+        cpu: &crate::tiers::CpuMap,
+    ) -> Vec<serde_json::Value> {
+        let read = crate::topology::Topology::from_cr(cr).unwrap();
+        let large = sizing("large");
+        topology_for_apply(
+            read,
+            None,
+            replicas,
+            disk,
+            mem,
+            (large.cpu_req, large.cpu_lim),
+            1,
+            "x",
+            cpu,
+        )
+        .unwrap()
+        .render(&node_persistence(true))
+    }
+
+    #[test]
+    fn a_save_without_cpu_keeps_every_pool_as_read() {
+        let none = crate::tiers::CpuMap::new();
+        let legacy = cr_of(legacy_pools(3, "10Gi", "2Gi", "500m", "2"));
+        assert_eq!(
+            save_of(&legacy, 3, "10Gi", "2Gi", &none),
+            legacy["spec"]["nodePools"].as_array().unwrap().clone(),
+            "a preset change must not rewrite a legacy CPU"
+        );
+        let tiered = tiered_cr();
+        assert_eq!(
+            save_of(&tiered, 3, "128Gi", "8Gi", &none),
+            tiered["spec"]["nodePools"].as_array().unwrap().clone()
+        );
+    }
+
+    #[test]
+    fn a_save_with_cpu_changes_only_that_pool() {
+        use crate::tiers::CpuPool;
+        use crate::topology::PoolKind;
+        let tiered = tiered_cr();
+        let cpu: crate::tiers::CpuMap = [(
+            CpuPool::Pool(PoolKind::Warm),
+            ("1".to_string(), "2".to_string()),
+        )]
+        .into();
+        let saved = save_of(&tiered, 3, "128Gi", "8Gi", &cpu);
+        let before = tiered["spec"]["nodePools"].as_array().unwrap();
+        for (b, a) in before.iter().zip(&saved) {
+            if a["component"] == "warm" {
+                assert_eq!(a["resources"]["requests"]["cpu"], "1");
+                assert_eq!(a["resources"]["limits"]["cpu"], "2");
+                let (mut a, mut b) = (a.clone(), b.clone());
+                a["resources"] = serde_json::Value::Null;
+                b["resources"] = serde_json::Value::Null;
+                assert_eq!(a, b, "only the warm CPU moves");
+            } else {
+                assert_eq!(a, b, "{}", a["component"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_memory_change_keeps_cpu_unless_named() {
+        let none = crate::tiers::CpuMap::new();
+        let tiered = tiered_cr();
+        let saved = save_of(&tiered, 3, "128Gi", "16Gi", &none);
+        let hot_before = &tiered["spec"]["nodePools"][0];
+        assert_eq!(saved[0]["resources"]["requests"]["memory"], "16Gi");
+        assert_eq!(
+            saved[0]["resources"]["requests"]["cpu"],
+            hot_before["resources"]["requests"]["cpu"]
+        );
+        assert_eq!(
+            saved[0]["resources"]["limits"]["cpu"],
+            hot_before["resources"]["limits"]["cpu"]
+        );
     }
 }

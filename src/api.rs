@@ -102,6 +102,27 @@ pub struct ClusterStatus {
     /// deployment that never deferred anything both read as fine.
     #[serde(default)]
     pub provisioning: ProvisioningStatus,
+    /// Every node pool the CR has, with its size and CPU (ADR-077 amendment
+    /// 3): what the Config tab's resources table lists and edits.
+    #[serde(default)]
+    pub pools: Vec<PoolStatus>,
+    /// `spec.dashboards`' CPU request and limit, "" when the CR has none.
+    #[serde(default)]
+    pub dashboards_cpu: String,
+    #[serde(default)]
+    pub dashboards_cpu_limit: String,
+}
+
+/// One node pool as the CR carries it (ADR-077 amendment 3).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoolStatus {
+    /// The pool's component: `nodes` (hot), `warm`, `cold`, `masters`, …
+    pub name: String,
+    pub replicas: u32,
+    pub memory: String,
+    pub disk: String,
+    pub cpu: String,
+    pub cpu_limit: String,
 }
 
 /// The deferred half of a create/save — did it happen? (ADR-052)
@@ -1203,6 +1224,9 @@ mod server {
             snapshot: snapshot_dto(&s.snapshot),
             activity: activity_dto(&s.activity),
             provisioning: provisioning_dto(&s.provisioning),
+            pools: s.pools,
+            dashboards_cpu: s.dashboards_cpu,
+            dashboards_cpu_limit: s.dashboards_cpu_limit,
         }
     }
 

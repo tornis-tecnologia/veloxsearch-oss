@@ -256,3 +256,33 @@ deployment: the console suggests a value and leaves the field open.
 4. **Dashboards' CPU is carried.** An existing CR keeps the CPU its
    `spec.dashboards` carries (the `200m`/`500m` every earlier version wrote);
    only a new deployment gets the 250m default, and only a named CPU moves it.
+5. **On a live deployment (the Config tab)** every pool the CR has, and
+   Dashboards, is a row — nodes, memory and disk as facts, the CPU editable,
+   the limit beside it. The deployment's status carries the pools
+   (`ClusterStatus.pools`, read off the CR) so the table needs no second call.
+   A save sends the CPU of exactly the pools whose CPU in effect differs from
+   what they run with, and the server keeps every other CPU **as read**: the
+   save path no longer restates the hot CPU from the size preset or
+   re-derives it from a changed memory (`hot_cpu_on_save` is gone). Instead
+   the form's hot field follows the suggestion while untouched — the
+   preset's CPU after a size change (from memory on a tiered deployment), the
+   memory-derived one after a memory edit — so changing a size still moves
+   the CPU, visibly, and a save that edits only extra settings rewrites no
+   CPU. The confirm dialog names the pools whose CPU changes; the operator
+   rolls those, one node at a time, and nothing else for this. The save stays
+   locked while the deployment is not settled (ADR-050).
+6. **The forms run the fit.** The wizard and the Config tab read the
+   servers' free room (`cluster_capacity.rooms`, admin only), show it — the
+   largest server and the total, with the system's 10% kept out — and run
+   the same best fit on the pods the request would start, at the CPU in
+   effect (typed, or the suggestion a blank field stands for) and each pool's
+   memory: the pool with nowhere to go is marked and Next / Save is blocked.
+   The Config tab does not know where a pool's pods run, so it gives their
+   current requests back to the largest rooms — optimistic; the server, which
+   lists the pods, is the exact stop.
+   *Known gap:* a tenant is not fit-checked (it never sees the servers) and
+   its ResourceQuota is not checked; the room is a snapshot, so a pod another
+   deployment starts meanwhile can still leave a rolled pod Pending, and the
+   save lock (ADR-050) then keeps the Config tab from undoing it. Follow-up:
+   check a tenant's quota, and let a deployment stalled on an unschedulable
+   pod edit its CPU.

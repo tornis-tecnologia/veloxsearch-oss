@@ -9,6 +9,14 @@ are called out explicitly.
 ## [Unreleased]
 
 ### Added
+- **CPU per pool on a live deployment** (ADR-077 amendment 3). The Config tab
+  lists every pool and Dashboards with its nodes, memory, disk and CPU; the
+  CPU is editable (limit twice it), and a save changes, and restarts, only the
+  pools whose CPU changed. The deployment list carries `pools`,
+  `dashboards_cpu` and `dashboards_cpu_limit`. The tab shows what the servers
+  have free and blocks a save whose rolled pods would not fit it (the fit
+  below); the API refuses it with a 400, before any pod restarts.
+
 - **CPU per pool at create** (ADR-077 amendment 3). Every pool the wizard
   creates — hot (preset or custom, tiered or not), warm, cold, the dedicated
   masters and Dashboards — has a CPU field that is always open: blank takes
@@ -79,6 +87,11 @@ are called out explicitly.
   the project, and a table adopters can add themselves to.
 
 ### Changed
+- A save no longer rewrites a pool's CPU it was not given (ADR-077
+  amendment 3): before, saving an untiered deployment reset its hot CPU to the
+  size preset's, and a tiered one re-derived it from a changed memory. The
+  Config form now proposes that CPU in the field and sends it, so the change
+  is visible before it happens.
 - **The READMEs (en, pt-BR, es) lead with what VeloxSearch replaces.** A
   one-line position ("self-hosted alternative to Amazon OpenSearch Service and
   Elastic Cloud Enterprise, on any Kubernetes cluster"), a link bar, a demo
