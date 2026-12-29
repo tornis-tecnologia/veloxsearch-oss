@@ -271,15 +271,18 @@ deployment: the console suggests a value and leaves the field open.
    CPU. The confirm dialog names the pools whose CPU changes; the operator
    rolls those, one node at a time, and nothing else for this. The save stays
    locked while the deployment is not settled (ADR-050).
-6. **The forms check the CPU in effect.** The ceiling is checked in the
-   browser on the CPU a pool will get — typed, or the suggestion a blank
-   field stands for (hot Custom at 48Gi derives 12 vCPU) — so a suggestion
-   above the largest server marks its field instead of surfacing as the
-   server's 400 (or, tiered, as a pod that never schedules). The server keeps
-   checking typed CPU only.
-   *Known gap:* the ceiling is the largest server's allocatable CPU, not its
-   free CPU, and a tenant's ResourceQuota is not checked. A CPU that passes
-   can still leave a rolled pod Pending, and the save lock (ADR-050) then
-   keeps the Config tab from undoing it. That is a follow-up: warn against
-   free CPU, check a tenant's quota, and let a deployment stalled on an
-   unschedulable pod edit its CPU.
+6. **The forms run the fit.** The wizard and the Config tab read the
+   servers' free room (`cluster_capacity.rooms`, admin only), show it — the
+   largest server and the total, with the system's 10% kept out — and run
+   the same best fit on the pods the request would start, at the CPU in
+   effect (typed, or the suggestion a blank field stands for) and each pool's
+   memory: the pool with nowhere to go is marked and Next / Save is blocked.
+   The Config tab does not know where a pool's pods run, so it gives their
+   current requests back to the largest rooms — optimistic; the server, which
+   lists the pods, is the exact stop.
+   *Known gap:* a tenant is not fit-checked (it never sees the servers) and
+   its ResourceQuota is not checked; the room is a snapshot, so a pod another
+   deployment starts meanwhile can still leave a rolled pod Pending, and the
+   save lock (ADR-050) then keeps the Config tab from undoing it. Follow-up:
+   check a tenant's quota, and let a deployment stalled on an unschedulable
+   pod edit its CPU.

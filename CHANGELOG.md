@@ -13,7 +13,9 @@ are called out explicitly.
   lists every pool and Dashboards with its nodes, memory, disk and CPU; the
   CPU is editable (limit twice it), and a save changes, and restarts, only the
   pools whose CPU changed. The deployment list carries `pools`,
-  `dashboards_cpu` and `dashboards_cpu_limit`.
+  `dashboards_cpu` and `dashboards_cpu_limit`. The tab shows what the servers
+  have free and blocks a save whose rolled pods would not fit it (the fit
+  below); the API refuses it with a 400, before any pod restarts.
 
 - **CPU per pool at create** (ADR-077 amendment 3). Every pool the wizard
   creates — hot (preset or custom, tiered or not), warm, cold, the dedicated
