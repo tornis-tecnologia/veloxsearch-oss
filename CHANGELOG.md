@@ -9,6 +9,21 @@ are called out explicitly.
 ## [Unreleased]
 
 ### Added
+- **Dedicated machine-learning and coordinating pools, and Dashboards sizing**
+  (ADR-077 amendment 4). The wizard adds an ML pool and a coordinating pool
+  (coordinating-only nodes), each with its own node count, memory, CPU and
+  disk, and sizes Dashboards' memory (one number, 1Gi by default) and
+  replicas (1–3). `POST /api/create_cluster` and `/api/save_cluster` take
+  `dedicated` (`ml` / `coord`: an object adds or resizes, `null` removes on a
+  save) and `dashboards` (`memory`, `replicas`); `GET /api/tier_defaults`
+  gains `dedicated` and Dashboards' `memory`, `min_memory`, `max_replicas`;
+  the deployment list carries `dashboards_memory` and `dashboards_replicas`.
+  New deployments' Dashboards reserve 1Gi (was 512Mi, with the same 1Gi
+  limit); existing ones keep theirs until edited. The wizard's memory and
+  disk bars count the dedicated pools, the masters they bring in and
+  Dashboards' memory × replicas; the Capacity screen's "how many more fit"
+  estimate counts a Dashboards pod per deployment.
+
 - **CPU per pool on a live deployment** (ADR-077 amendment 3). The Config tab
   lists every pool and Dashboards with its nodes, memory, disk and CPU; the
   CPU is editable (limit twice it), and a save changes, and restarts, only the

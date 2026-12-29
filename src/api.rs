@@ -111,6 +111,12 @@ pub struct ClusterStatus {
     pub dashboards_cpu: String,
     #[serde(default)]
     pub dashboards_cpu_limit: String,
+    /// `spec.dashboards`' memory limit, "" when the CR has none, and the
+    /// replicas asked for (ADR-077 amendment 4).
+    #[serde(default)]
+    pub dashboards_memory: String,
+    #[serde(default)]
+    pub dashboards_replicas: u32,
 }
 
 /// One node pool as the CR carries it (ADR-077 amendment 3).
@@ -921,6 +927,33 @@ mod server {
         /// suggested (create) or current (save) CPU.
         #[serde(default)]
         pub cpu: Option<std::collections::BTreeMap<String, String>>,
+        /// Dedicated pools (ADR-077 amendment 4), keyed `ml` / `coord`: an
+        /// object adds or resizes the pool, `null` removes it (a save only),
+        /// an absent key leaves it as it is. Its CPU is in `cpu`.
+        #[serde(default)]
+        pub dedicated: Option<std::collections::BTreeMap<String, Option<DedicatedReq>>>,
+        /// Dashboards' memory and replicas (amendment 4); an absent field
+        /// keeps what the deployment has. Its CPU is in `cpu`.
+        #[serde(default)]
+        pub dashboards: Option<DashboardsReq>,
+    }
+
+    /// One dedicated pool's size: its node count, memory (request = limit)
+    /// and disk.
+    #[derive(Deserialize)]
+    pub struct DedicatedReq {
+        pub nodes: u32,
+        pub memory: String,
+        pub disk: String,
+    }
+
+    /// Dashboards' memory (one number, request = limit) and replicas.
+    #[derive(Deserialize)]
+    pub struct DashboardsReq {
+        #[serde(default)]
+        pub memory: Option<String>,
+        #[serde(default)]
+        pub replicas: Option<u32>,
     }
 
     /// The wizard's data tiers: hot, the warm and/or cold it adds, and the
@@ -1227,6 +1260,8 @@ mod server {
             pools: s.pools,
             dashboards_cpu: s.dashboards_cpu,
             dashboards_cpu_limit: s.dashboards_cpu_limit,
+            dashboards_memory: s.dashboards_memory,
+            dashboards_replicas: s.dashboards_replicas,
         }
     }
 
@@ -1400,6 +1435,93 @@ mod server {
         }
     }
 
+    /// The request's dedicated pools, checked (ADR-077 amendment 4): `ml` and
+    /// `coord` only, 1 to [`crate::tiers::DEDICATED_MAX_NODES`] nodes, the node
+    /// memory bounds, a disk of at least [`crate::tiers::DEDICATED_MIN_DISK`].
+    /// `null` removes a pool, which a new deployment has nothing to remove
+    /// from. Every message names the pool, as the forms show it.
+    pub fn parse_dedicated(
+        req: Option<std::collections::BTreeMap<String, Option<DedicatedReq>>>,
+        create: bool,
+    ) -> Result<
+        std::collections::BTreeMap<crate::topology::PoolKind, Option<crate::topology::TierSize>>,
+        String,
+    > {
+        use crate::topology::PoolKind;
+        let mut out = std::collections::BTreeMap::new();
+        for (key, value) in req.unwrap_or_default() {
+            let (kind, label) = match key.as_str() {
+                "ml" => (PoolKind::Ml, "machine learning"),
+                "coord" => (PoolKind::Coord, "coordinating"),
+                _ => {
+                    return Err(format!(
+                        "dedicated: {key:?} is not a dedicated pool (ml or coord)"
+                    ))
+                }
+            };
+            let Some(r) = value else {
+                if create {
+                    return Err(format!("{label}: a new deployment has no pool to remove"));
+                }
+                out.insert(kind, None);
+                continue;
+            };
+            let max = crate::tiers::DEDICATED_MAX_NODES;
+            if r.nodes == 0 || r.nodes > max {
+                return Err(format!("{label}: between 1 and {max} nodes"));
+            }
+            crate::k8s::memory_check(&r.memory).map_err(|e| format!("{label}: {e:#}"))?;
+            let min = crate::tiers::DEDICATED_MIN_DISK;
+            let disk = crate::capacity::parse_qty_bytes(&r.disk);
+            if disk == 0 {
+                return Err(format!("{label}: invalid disk '{}'", r.disk));
+            }
+            if disk < crate::capacity::parse_qty_bytes(min) {
+                return Err(format!("{label}: a disk of at least {min}"));
+            }
+            out.insert(
+                kind,
+                Some(crate::topology::TierSize {
+                    nodes: r.nodes,
+                    memory: r.memory.trim().to_string(),
+                    disk: r.disk.trim().to_string(),
+                    cpu: None,
+                }),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Dashboards' memory and replicas, checked (amendment 4): memory at
+    /// least [`crate::tiers::DASHBOARDS_MIN_MEMORY`], 1 to
+    /// [`crate::tiers::DASHBOARDS_MAX_REPLICAS`] replicas.
+    pub fn parse_dashboards(
+        req: Option<DashboardsReq>,
+    ) -> Result<(Option<String>, Option<u32>), String> {
+        let Some(r) = req else {
+            return Ok((None, None));
+        };
+        let memory = r
+            .memory
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        if let Some(m) = &memory {
+            let min = crate::tiers::DASHBOARDS_MIN_MEMORY;
+            let bytes = crate::capacity::parse_qty_bytes(m);
+            if bytes == 0 {
+                return Err(format!("Dashboards: invalid memory '{m}'"));
+            }
+            if bytes < crate::capacity::parse_qty_bytes(min) {
+                return Err(format!("Dashboards: at least {min} of memory"));
+            }
+        }
+        let max = crate::tiers::DASHBOARDS_MAX_REPLICAS;
+        if r.replicas.is_some_and(|n| n == 0 || n > max) {
+            return Err(format!("Dashboards: between 1 and {max} replicas"));
+        }
+        Ok((memory, r.replicas))
+    }
+
     /// Check a tiered create against the tier rules (`tiers`), before
     /// anything is written (#52), and turn it into the topology's sizes. Every
     /// message names the tier: the wizard shows it next to that row. A tier's
@@ -1568,6 +1690,10 @@ mod server {
             // Set by both handlers from the request's `cpu` map (amendment 3).
             cpu: crate::tiers::CpuMap::new(),
             fit: false,
+            // Set by both handlers from the request's `dashboards` (amendment 4).
+            dashboards_memory: None,
+            dashboards_replicas: None,
+            dedicated: Default::default(),
         })
     }
 
@@ -2029,10 +2155,22 @@ mod server {
     /// do not fit the servers' free room, ADR-077 amendment 3) is a 400 with
     /// its own text; anything else is the K8s layer's 500.
     fn apply_error(e: anyhow::Error) -> ApiError {
-        match e.downcast_ref::<crate::capacity::FitError>() {
-            Some(fit) => ApiError::bad_request(fit.to_string()),
+        match refusal_of(&e) {
+            Some(text) => ApiError::bad_request(text),
             None => ApiError::internal(e),
         }
+    }
+
+    /// The text of an apply error that is the request's fault — the fit's
+    /// refusal (amendment 3) or a pool edit the deployment cannot take
+    /// (amendment 4) — `None` for the K8s layer's own failures.
+    fn refusal_of(e: &anyhow::Error) -> Option<String> {
+        e.downcast_ref::<crate::capacity::FitError>()
+            .map(ToString::to_string)
+            .or_else(|| {
+                e.downcast_ref::<crate::topology::PoolEditError>()
+                    .map(ToString::to_string)
+            })
     }
 
     /// #139: a create is whole or gone — never "error" AND "created". When
@@ -2052,9 +2190,9 @@ mod server {
             return Ok(());
         };
         match roll_back().await {
-            Ok(()) => match e.downcast_ref::<crate::capacity::FitError>() {
-                Some(fit) => Err(ApiError::bad_request(format!(
-                    "{fit} — nothing was created"
+            Ok(()) => match refusal_of(&e) {
+                Some(text) => Err(ApiError::bad_request(format!(
+                    "{text} — nothing was created"
                 ))),
                 None => Err(ApiError::internal(format!(
                     "{e:#} — the deployment was rolled back; nothing was created"
@@ -2111,6 +2249,10 @@ mod server {
         ov.zones = zones;
         // ADR-077 amendment 3: a CPU per pool, checked before anything exists.
         ov.cpu = cpu_of_request(req.cpu.clone())?;
+        // Amendment 4: dedicated pools and Dashboards' size, likewise.
+        ov.dedicated = parse_dedicated(req.dedicated, true).map_err(ApiError::bad_request)?;
+        (ov.dashboards_memory, ov.dashboards_replicas) =
+            parse_dashboards(req.dashboards).map_err(ApiError::bad_request)?;
         // The fit is an admin's (a tenant never sees the servers, ADR-044).
         ov.fit = scope.is_admin();
         // ADR-077 amendment 1: data tiers, checked before anything exists. The
@@ -2232,6 +2374,11 @@ mod server {
         // ADR-077 amendment 3: the CPU of the pools the form changed, and
         // only those; every other pool keeps its CPU as read.
         ov.cpu = cpu_of_request(req.cpu.clone())?;
+        // Amendment 4: the dedicated pools added, resized or removed, and
+        // Dashboards' size — only what the form names.
+        ov.dedicated = parse_dedicated(req.dedicated, false).map_err(ApiError::bad_request)?;
+        (ov.dashboards_memory, ov.dashboards_replicas) =
+            parse_dashboards(req.dashboards).map_err(ApiError::bad_request)?;
         // The fit is an admin's (a tenant never sees the servers, ADR-044).
         ov.fit = scope.is_admin();
         // ADR-062: a save keeps the deployment's retention — except when it
@@ -4235,6 +4382,81 @@ mod server {
                 .unwrap_err()
                 .contains("administrator"));
             assert_eq!(zones_check(Some(1), 3, false), Ok(1));
+        }
+
+        /// ADR-077 amendment 4: each dedicated pool field checked, every
+        /// message naming the pool; `null` removes, on a save only.
+        #[test]
+        fn parse_dedicated_checks_each_field() {
+            use crate::topology::{PoolKind, TierSize};
+            use std::collections::BTreeMap;
+            let req = |nodes: u32, memory: &str, disk: &str| {
+                Some(DedicatedReq {
+                    nodes,
+                    memory: memory.into(),
+                    disk: disk.into(),
+                })
+            };
+            let one = |k: &str, v: Option<DedicatedReq>| Some(BTreeMap::from([(k.to_string(), v)]));
+            assert_eq!(
+                parse_dedicated(one("ml", req(1, "4Gi", "20Gi")), true).unwrap(),
+                BTreeMap::from([(
+                    PoolKind::Ml,
+                    Some(TierSize {
+                        nodes: 1,
+                        memory: "4Gi".into(),
+                        disk: "20Gi".into(),
+                        cpu: None
+                    })
+                )])
+            );
+            let err = |k: &str, v: Option<DedicatedReq>, create: bool| {
+                parse_dedicated(one(k, v), create).unwrap_err()
+            };
+            assert!(err("ml", req(0, "4Gi", "20Gi"), true).starts_with("machine learning:"));
+            assert!(err("coord", req(11, "4Gi", "10Gi"), true).starts_with("coordinating:"));
+            assert!(err("ml", req(1, "512Mi", "20Gi"), true).starts_with("machine learning:"));
+            assert!(err("ml", req(1, "4Gi", "1Gi"), true).starts_with("machine learning:"));
+            assert!(err("ml", req(1, "4Gi", "lots"), true).starts_with("machine learning:"));
+            assert!(err("warm", req(1, "4Gi", "20Gi"), true).contains("warm"));
+            assert!(err("ml", None, true).starts_with("machine learning:"));
+            assert_eq!(
+                parse_dedicated(one("ml", None), false).unwrap(),
+                BTreeMap::from([(PoolKind::Ml, None)])
+            );
+            assert!(parse_dedicated(None, true).unwrap().is_empty());
+        }
+
+        #[test]
+        fn parse_dashboards_bounds() {
+            let r = |m: Option<&str>, n: Option<u32>| {
+                parse_dashboards(Some(DashboardsReq {
+                    memory: m.map(String::from),
+                    replicas: n,
+                }))
+            };
+            assert!(r(Some("256Mi"), None).is_err());
+            assert!(r(Some("lots"), None).is_err());
+            assert!(r(None, Some(0)).is_err());
+            assert!(r(None, Some(4)).is_err());
+            assert_eq!(
+                r(Some("2Gi"), Some(2)).unwrap(),
+                (Some("2Gi".to_string()), Some(2))
+            );
+            assert_eq!(parse_dashboards(None).unwrap(), (None, None));
+        }
+
+        /// A pool edit the deployment cannot take is the caller's to change.
+        #[test]
+        fn a_pool_edit_refusal_is_a_400() {
+            let e = apply_error(
+                anyhow::Error::new(crate::topology::PoolEditError(
+                    "the deployment has no \"ml\" pool to remove".into(),
+                ))
+                .context("applying"),
+            );
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+            assert!(e.message.contains("\"ml\""), "{}", e.message);
         }
 
         /// A create or save whose pods do not fit is the caller's to change:

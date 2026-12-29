@@ -446,6 +446,64 @@ pub fn zones_of(data: &Value) -> u32 {
         .unwrap_or(1)
 }
 
+/// The roles of a coordinating-only pool (ADR-077 amendment 4): none. The
+/// CRD wants `roles` present, not non-empty, and operator 3.0.0 boots such a
+/// node as coordinating-only — checked live before this shipped (plan
+/// 2026-12-29 Task 1). It reads back as `[]` ([`Pool::from_value`]), so a
+/// save never turns it into a data node.
+pub const COORD_ROLES: [&str; 0] = [];
+
+/// A pool edit a save cannot make (ADR-077 amendment 4): adding or removing
+/// a pool other than ML or coordinating, or removing one the deployment does
+/// not have. The request's fault, so a 400 (`api::apply_error`), never a 500.
+#[derive(Debug)]
+pub struct PoolEditError(pub String);
+
+impl std::fmt::Display for PoolEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PoolEditError {}
+
+/// Only ML and coordinating are added, resized or removed through a save;
+/// warm, cold and masters move data or the cluster manager (#294).
+fn dedicated_only(kind: PoolKind) -> Result<()> {
+    match kind {
+        PoolKind::Ml | PoolKind::Coord => Ok(()),
+        other => Err(PoolEditError(format!(
+            "the {:?} pool is not one a save adds or removes (only ml and coord)",
+            other.component()
+        ))
+        .into()),
+    }
+}
+
+/// A new dedicated pool: ML runs models (`ml`), coordinating holds no role
+/// ([`COORD_ROLES`]); the CPU is the size's, else it follows the memory.
+fn dedicated_pool(kind: PoolKind, size: &TierSize) -> Pool {
+    let roles = match kind {
+        PoolKind::Ml => vec!["ml".to_string()],
+        _ => COORD_ROLES.map(String::from).to_vec(),
+    };
+    let (req, lim) = size
+        .cpu
+        .clone()
+        .or_else(|| tiers::cpu_for(kind, &size.memory))
+        .unwrap_or_default();
+    Pool::new(
+        kind,
+        size.nodes,
+        &size.disk,
+        &size.memory,
+        &req,
+        &lim,
+        roles,
+        None,
+    )
+}
+
 /// The 3 dedicated cluster managers of ADR-077 decision 6, fixed at create
 /// until PR4 makes them editable.
 fn masters_pool() -> Pool {
@@ -644,7 +702,11 @@ impl Topology {
                 continue;
             };
             let Some(p) = self.pools.iter_mut().find(|p| p.kind == kind) else {
-                bail!("the deployment has no {:?} pool", kind.component());
+                return Err(PoolEditError(format!(
+                    "cpu: the deployment has no {:?} pool",
+                    kind.component()
+                ))
+                .into());
             };
             p.cpu_request = request.clone();
             p.cpu_limit = limit.clone();
@@ -662,6 +724,85 @@ impl Topology {
             }
         }
         self
+    }
+
+    /// A NEW deployment's dedicated ML and coordinating pools (ADR-077
+    /// amendment 4), then the masters rule over every OpenSearch node —
+    /// these count too (#292): above [`tiers::MASTERS_ABOVE`] without
+    /// dedicated masters, the hot pool gives up `cluster_manager` to 3 of
+    /// them, as [`Topology::untiered`] and [`Topology::tiered`] do.
+    pub fn with_new_dedicated(
+        mut self,
+        ml: Option<&TierSize>,
+        coord: Option<&TierSize>,
+    ) -> Topology {
+        for (kind, size) in [(PoolKind::Ml, ml), (PoolKind::Coord, coord)] {
+            if let Some(size) = size {
+                self.pools.retain(|p| p.kind != kind);
+                self.pools.push(dedicated_pool(kind, size));
+            }
+        }
+        let nodes: u32 = self
+            .pools
+            .iter()
+            .filter(|p| p.kind != PoolKind::Masters)
+            .map(|p| p.replicas)
+            .sum();
+        if tiers::needs_dedicated_masters(nodes)
+            && !self.pools.iter().any(|p| p.kind == PoolKind::Masters)
+        {
+            self.hot_mut().roles.retain(|r| r != "cluster_manager");
+            self.pools.push(masters_pool());
+        }
+        self.pools.sort_by_key(|p| p.kind);
+        self
+    }
+
+    /// A save's ML or coordinating pool (amendment 4): resized when the
+    /// deployment has it — count, memory, disk, and the CPU only when given
+    /// (amendment 3) — else added, spread over the deployment's `zones` like
+    /// every new pool. Never moves the cluster manager: that is #294's
+    /// migration, whatever the node count becomes.
+    pub fn with_dedicated(
+        mut self,
+        kind: PoolKind,
+        size: &TierSize,
+        zones: u32,
+        deployment: &str,
+    ) -> Result<Topology> {
+        dedicated_only(kind)?;
+        if let Some(p) = self.pools.iter_mut().find(|p| p.kind == kind) {
+            p.replicas = size.nodes;
+            p.memory = size.memory.clone();
+            p.disk = size.disk.clone();
+            if let Some((request, limit)) = &size.cpu {
+                p.cpu_request = request.clone();
+                p.cpu_limit = limit.clone();
+            }
+            return Ok(self);
+        }
+        let mut pool = dedicated_pool(kind, size);
+        if zones > 1 {
+            pool.zones = Some((zones, deployment.to_string()));
+        }
+        self.pools.push(pool);
+        self.pools.sort_by_key(|p| p.kind);
+        Ok(self)
+    }
+
+    /// A save that removes the ML or coordinating pool (amendment 4): the
+    /// operator drains it — they hold no shards — and its PVCs stay behind.
+    pub fn without(mut self, kind: PoolKind) -> Result<Topology> {
+        dedicated_only(kind)?;
+        if !self.pools.iter().any(|p| p.kind == kind) {
+            return Err(PoolEditError(format!(
+                "the deployment has no {:?} pool to remove",
+                kind.component()
+            ))
+            .into());
+        }
+        self.pools.retain(|p| p.kind != kind);
+        Ok(self)
     }
 
     pub fn hot(&self) -> &Pool {
@@ -1435,5 +1576,145 @@ mod tests {
         assert_eq!(warm["resources"]["limits"]["cpu"], "2");
         assert_eq!(warm["resources"]["requests"]["memory"], "2Gi");
         assert_eq!(warm["resources"]["limits"]["memory"], "2Gi");
+    }
+
+    fn kinds(t: &Topology) -> Vec<PoolKind> {
+        t.pools().iter().map(|p| p.kind).collect()
+    }
+
+    fn of(t: &Topology, kind: PoolKind) -> &Pool {
+        t.pools().iter().find(|p| p.kind == kind).unwrap()
+    }
+
+    fn cpu_of(p: &Pool) -> (&str, &str) {
+        (p.cpu_request.as_str(), p.cpu_limit.as_str())
+    }
+
+    fn legacy_cr() -> serde_json::Value {
+        let hot = Topology::legacy(3, "30Gi", "4Gi", "1", "2").render(&longhorn());
+        cr(json!([hot[0]]))
+    }
+
+    /// ADR-077 amendment 4: ML is `["ml"]`, coordinating [`COORD_ROLES`];
+    /// their CPU follows their memory (2 GB and 4 GB per vCPU). Five
+    /// OpenSearch nodes in all keep the cluster manager on hot.
+    #[test]
+    fn dedicated_pools_render_with_their_roles() {
+        let t = Topology::untiered(3, "30Gi", "4Gi", "1", "2")
+            .with_new_dedicated(Some(&tier(1, "4Gi", "20Gi")), Some(&tier(1, "4Gi", "10Gi")));
+        assert_eq!(kinds(&t), [PoolKind::Hot, PoolKind::Ml, PoolKind::Coord]);
+        let ml = of(&t, PoolKind::Ml);
+        assert_eq!(ml.roles, ["ml"]);
+        assert_eq!(cpu_of(ml), ("2", "4"));
+        assert_eq!((ml.replicas, ml.disk.as_str()), (1, "20Gi"));
+        let co = of(&t, PoolKind::Coord);
+        assert_eq!(co.roles, COORD_ROLES.map(String::from).to_vec());
+        assert_eq!(cpu_of(co), ("1", "2"));
+        assert_eq!(t.hot().roles, LEGACY_ROLES.map(String::from).to_vec());
+    }
+
+    /// The masters rule counts every OpenSearch node (#292): 3 hot + 1 ML +
+    /// 2 coordinating = 6 > 5, so 3 dedicated masters take the role.
+    #[test]
+    fn dedicated_nodes_count_for_the_masters_rule() {
+        let t = Topology::untiered(3, "30Gi", "4Gi", "1", "2")
+            .with_new_dedicated(Some(&tier(1, "4Gi", "20Gi")), Some(&tier(2, "4Gi", "10Gi")));
+        assert_eq!(
+            kinds(&t),
+            [
+                PoolKind::Hot,
+                PoolKind::Masters,
+                PoolKind::Ml,
+                PoolKind::Coord
+            ]
+        );
+        assert_eq!(t.hot().roles, ["data", "ingest"]);
+    }
+
+    #[test]
+    fn a_save_adds_a_dedicated_pool_with_the_zones_spread() {
+        let read = legacy_cr();
+        let t = Topology::from_cr(&read)
+            .unwrap()
+            .unwrap()
+            .with_dedicated(PoolKind::Ml, &tier(1, "4Gi", "20Gi"), 3, "abc")
+            .unwrap();
+        let out = t.render(&longhorn());
+        assert_eq!(out[0], read["spec"]["nodePools"][0]);
+        assert_eq!(out[1]["component"], "ml");
+        assert_eq!(out[1]["topologySpreadConstraints"][0]["minDomains"], 3);
+    }
+
+    /// A resize keeps the CPU as read unless one is given (amendment 3: a
+    /// save never rewrites a CPU it was not given).
+    #[test]
+    fn a_save_resizes_a_dedicated_pool_and_keeps_its_cpu() {
+        let hot = Topology::legacy(3, "30Gi", "4Gi", "1", "2").render(&longhorn());
+        let ml = json!({ "component": "ml", "replicas": 1, "diskSize": "20Gi", "roles": ["ml"],
+            "resources": { "requests": { "memory": "4Gi", "cpu": "2" }, "limits": { "memory": "4Gi", "cpu": "4" } } });
+        let t = Topology::from_cr(&cr(json!([hot[0], ml])))
+            .unwrap()
+            .unwrap()
+            .with_dedicated(PoolKind::Ml, &tier(2, "8Gi", "30Gi"), 1, "abc")
+            .unwrap();
+        let ml = of(&t, PoolKind::Ml);
+        assert_eq!(
+            (ml.replicas, ml.memory.as_str(), ml.disk.as_str()),
+            (2, "8Gi", "30Gi")
+        );
+        assert_eq!(cpu_of(ml), ("2", "4"));
+    }
+
+    /// Moving the cluster manager is #294's migration, never a save's.
+    #[test]
+    fn a_save_never_adds_masters_for_dedicated_pools() {
+        let t = Topology::from_cr(&legacy_cr())
+            .unwrap()
+            .unwrap()
+            .with_dedicated(PoolKind::Coord, &tier(3, "4Gi", "10Gi"), 1, "abc")
+            .unwrap();
+        assert_eq!(kinds(&t), [PoolKind::Hot, PoolKind::Coord]);
+        assert_eq!(t.hot().roles, LEGACY_ROLES.map(String::from).to_vec());
+        assert!(Topology::from_cr(&legacy_cr())
+            .unwrap()
+            .unwrap()
+            .with_dedicated(PoolKind::Warm, &tier(2, "4Gi", "10Gi"), 1, "abc")
+            .is_err());
+    }
+
+    #[test]
+    fn without_drops_only_ml_or_coord() {
+        let t = Topology::untiered(3, "30Gi", "4Gi", "1", "2")
+            .with_new_dedicated(Some(&tier(1, "4Gi", "20Gi")), None);
+        assert_eq!(
+            kinds(&t.clone().without(PoolKind::Ml).unwrap()),
+            [PoolKind::Hot]
+        );
+        assert!(t.clone().without(PoolKind::Hot).is_err());
+        assert!(t.without(PoolKind::Warm).is_err());
+    }
+
+    #[test]
+    fn without_an_absent_pool_is_refused() {
+        let e = Topology::from_cr(&legacy_cr())
+            .unwrap()
+            .unwrap()
+            .without(PoolKind::Ml)
+            .unwrap_err();
+        assert!(e.to_string().contains("\"ml\""), "{e}");
+        assert!(e.downcast_ref::<PoolEditError>().is_some());
+    }
+
+    /// A coordinating pool read back with `roles: []` stays coordinating:
+    /// reading it as the legacy roles would roll it into a data node.
+    #[test]
+    fn an_empty_roles_list_reads_back_empty() {
+        let hot = Topology::legacy(3, "30Gi", "4Gi", "1", "2").render(&longhorn());
+        let coord = json!({ "component": "coord", "replicas": 1, "diskSize": "10Gi", "roles": [] });
+        let t = Topology::from_cr(&cr(json!([hot[0], coord])))
+            .unwrap()
+            .unwrap();
+        assert!(of(&t, PoolKind::Coord).roles.is_empty());
+        assert_eq!(t.render(&longhorn())[1]["roles"], json!([]));
     }
 }

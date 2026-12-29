@@ -419,6 +419,29 @@ pub fn needs_dedicated_masters(opensearch_nodes: u32) -> bool {
 pub const MASTER_MEMORY: &str = "2Gi";
 pub const MASTER_DISK: &str = "5Gi";
 
+/// A dedicated machine-learning pool's suggested size (ADR-077 amendment 4):
+/// one node — ML Commons runs a model on one node unless told to replicate it
+/// — with room for a few models on disk.
+pub const ML_NODES: u32 = 1;
+pub const ML_MEMORY: &str = "4Gi";
+pub const ML_DISK: &str = "20Gi";
+/// A coordinating pool's suggested size: two nodes, so a client pointed at
+/// them survives a restart; they hold no shard, so a small disk.
+pub const COORD_NODES: u32 = 2;
+pub const COORD_MEMORY: &str = "4Gi";
+pub const COORD_DISK: &str = "10Gi";
+/// A typo guard on a dedicated pool's count, not a capacity rule (the fit is).
+pub const DEDICATED_MAX_NODES: u32 = 10;
+/// The smallest disk a dedicated pool gets: the node's own state and logs.
+pub const DEDICATED_MIN_DISK: &str = "5Gi";
+
+/// A new deployment's Dashboards memory, request = limit (ADR-035's one
+/// number): the 1Gi limit it always had, now also what is reserved.
+pub const DASHBOARDS_MEMORY: &str = "1Gi";
+/// Below this a Dashboards server does not finish its saved-objects migration.
+pub const DASHBOARDS_MIN_MEMORY: &str = "512Mi";
+pub const DASHBOARDS_MAX_REPLICAS: u32 = 3;
+
 /// One tier's row of `GET /api/tier_defaults`.
 #[derive(Debug, Serialize)]
 pub struct TierDefaults {
@@ -448,6 +471,21 @@ pub struct Defaults {
     pub tiers: Vec<TierDefaults>,
     pub masters: MasterDefaults,
     pub dashboards: DashboardDefaults,
+    /// `ml` then `coord` (ADR-077 amendment 4).
+    pub dedicated: Vec<DedicatedDefaults>,
+}
+
+/// One dedicated pool's row of `GET /api/tier_defaults`: what the wizard
+/// opens its card with, and the bounds the server checks.
+#[derive(Debug, Serialize)]
+pub struct DedicatedDefaults {
+    pub pool: &'static str,
+    pub nodes: u32,
+    pub memory: &'static str,
+    pub disk: &'static str,
+    pub gb_per_vcpu: u64,
+    pub max_nodes: u32,
+    pub min_disk: &'static str,
 }
 
 /// Dashboards' row of `GET /api/tier_defaults`: the CPU a new deployment's
@@ -456,6 +494,9 @@ pub struct Defaults {
 pub struct DashboardDefaults {
     pub cpu: &'static str,
     pub min_cpu_millis: u64,
+    pub memory: &'static str,
+    pub min_memory: &'static str,
+    pub max_replicas: u32,
 }
 
 pub fn defaults() -> Defaults {
@@ -483,7 +524,25 @@ pub fn defaults() -> Defaults {
         dashboards: DashboardDefaults {
             cpu: DASHBOARDS_CPU,
             min_cpu_millis: DASHBOARDS_MIN_CPU_MILLIS,
+            memory: DASHBOARDS_MEMORY,
+            min_memory: DASHBOARDS_MIN_MEMORY,
+            max_replicas: DASHBOARDS_MAX_REPLICAS,
         },
+        dedicated: [
+            (PoolKind::Ml, ML_NODES, ML_MEMORY, ML_DISK),
+            (PoolKind::Coord, COORD_NODES, COORD_MEMORY, COORD_DISK),
+        ]
+        .into_iter()
+        .map(|(kind, nodes, memory, disk)| DedicatedDefaults {
+            pool: kind.component(),
+            nodes,
+            memory,
+            disk,
+            gb_per_vcpu: gb_per_vcpu(kind),
+            max_nodes: DEDICATED_MAX_NODES,
+            min_disk: DEDICATED_MIN_DISK,
+        })
+        .collect(),
     }
 }
 
@@ -712,5 +771,29 @@ mod tests {
         assert!(parse_cpu(&m(&[("masters", "100m")]))
             .unwrap_err()
             .starts_with("masters: "));
+    }
+
+    #[test]
+    fn defaults_carry_dedicated_pools_and_dashboards_memory() {
+        let d = defaults();
+        let ml = &d.dedicated[0];
+        assert_eq!(
+            (ml.pool, ml.nodes, ml.memory, ml.disk, ml.gb_per_vcpu),
+            ("ml", 1, "4Gi", "20Gi", 2)
+        );
+        let co = &d.dedicated[1];
+        assert_eq!(
+            (co.pool, co.nodes, co.memory, co.disk, co.gb_per_vcpu),
+            ("coord", 2, "4Gi", "10Gi", 4)
+        );
+        assert_eq!((ml.max_nodes, ml.min_disk), (10, "5Gi"));
+        assert_eq!(
+            (
+                d.dashboards.memory,
+                d.dashboards.min_memory,
+                d.dashboards.max_replicas
+            ),
+            ("1Gi", "512Mi", 3)
+        );
     }
 }

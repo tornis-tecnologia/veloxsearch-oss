@@ -28,7 +28,8 @@ import {
   HotCard, TierCard, MastersLine, LifecycleLine, ZoneChoice, TIER_DEFAULTS_FALLBACK, CUSTOM,
   initialTiers, isTiered, hasMasters, tierErrors, tierNodes, tierTotals, tierDaysTotal,
   tiersPayload, tierLines, lifecycleWalk, zonesOffered, defaultZones, perZoneDefault, resolveTiers,
-  DashboardsLine, cpuPayload, lineCpuErrors, hotCpuSuggestion, fitPods, wizardPods, fitErrors, RoomLine,
+  DashboardsLine, DedicatedCard, DEDICATED, dedicatedErrors, dedicatedPayload, dashboardsErrors, dashboardsPayload,
+  cpuPayload, lineCpuErrors, hotCpuSuggestion, fitPods, wizardPods, fitErrors, RoomLine,
 } from "./views_create_tiers.jsx";
 
 const PURPOSES = ["observability", "security", "search"];
@@ -112,6 +113,11 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const [hotCpu, setHotCpu] = useState("");
   const [mastersCpu, setMastersCpu] = useState("");
   const [dashCpu, setDashCpu] = useState("");
+  // ADR-077 amendment 4: Dashboards' size as typed (blank = the default),
+  // and the dedicated ML / coordinating cards (null = not added).
+  const [dashMem, setDashMem] = useState("");
+  const [dashReplicas, setDashReplicas] = useState("");
+  const [dedicated, setDedicated] = useState({ ml: null, coord: null });
   const [tierDefaults, setTierDefaults] = useState(TIER_DEFAULTS_FALLBACK);
   const [tiers, setTiers] = useState(() => initialTiers(TIER_DEFAULTS_FALLBACK));
 
@@ -234,17 +240,20 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const tiered = purpose !== "search" && isTiered(tiers);
   const resolved = resolveTiers(tiers, zones, tierDefaults);
   const active = tiered ? resolved : { ...resolved, warm: null, cold: null };
-  const masters = hasMasters(active, hot, tierDefaults, zones);
+  const masters = hasMasters(active, hot, tierDefaults, zones, dedicated);
   // The fit (ADR-077 amendment 3): every pod the deployment starts must fit
   // what the servers have free, less the system's 10% — admin only, like the
   // capacity (a tenant gets none, and the server is the stop for it).
   const rooms = capacity && Array.isArray(capacity.rooms) ? capacity.rooms : null;
   const fit = rooms ? fitPods(rooms, wizardPods({
     hot, tiers: active, tiered, showMasters: masters, masters: mastersCpu, dashboards: dashCpu, defaults: tierDefaults, zones,
+    dedicated, dashboardsMemory: dashMem, dashboardsReplicas: dashReplicas,
   })) : null;
   const tierErr = {
     ...tierErrors(active, hot, tierDefaults, t, zones),
     ...lineCpuErrors({ masters: mastersCpu, dashboards: dashCpu, showMasters: masters, defaults: tierDefaults, t }),
+    ...dedicatedErrors(dedicated, tierDefaults, t),
+    ...dashboardsErrors({ memory: dashMem, replicas: dashReplicas }, tierDefaults, t),
     ...fitErrors(fit, t, lang),
   };
   const tiersInvalid = Object.keys(tierErr).length > 0;
@@ -263,13 +272,14 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const diskNode = advanced ? customDisk.trim() || sz.disk : sz.disk;
   const hotCalc = { ...hot, memory: memNode, disk: diskNode };
   const nodes = tierNodes(active, hot, zones);
-  const { mem: addMem, disk: addDisk } = tierTotals(active, hotCalc, tierDefaults, zones);
+  const { mem: addMem, disk: addDisk } = tierTotals(active, hotCalc, tierDefaults, zones, dedicated,
+    { memory: dashMem, replicas: dashReplicas });
   const capRow = (res, add, total) => {
     if (!res || !total) return null;
     const used = res.used != null && capacity && capacity.metrics_available ? res.used : (res.requested ?? res.used ?? 0);
     const before = (used / total) * 100;
     const after = ((used + add) / total) * 100;
-    return { before, after, over: used + add > total };
+    return { before, after, over: used + add > total, add };
   };
   const capMem = capacity ? capRow(capacity.mem, addMem, capacity.mem && capacity.mem.total) : null;
   const capDisk = capacity && capacity.storage ? capRow(capacity.storage, addDisk, capacity.storage.total) : null;
@@ -299,8 +309,12 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
         // memory-derived suggestion too — the server would keep the preset's.
         cpu: cpuPayload({
           hot: hotCpu.trim() || (!tiered && advanced ? hotCpuSuggestion(hot, false, tierDefaults) : ""),
-          tiers: active, masters: mastersCpu, dashboards: dashCpu, showMasters: masters,
+          tiers: active, masters: mastersCpu, dashboards: dashCpu, showMasters: masters, dedicated,
         }),
+        // ADR-077 amendment 4: the dedicated pools added, and only the
+        // Dashboards fields typed.
+        dedicated: dedicatedPayload(dedicated),
+        dashboards: dashboardsPayload({ memory: dashMem, replicas: dashReplicas }),
       });
     } catch (e) {
       submitted.current = false;
@@ -334,8 +348,8 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
       {(capMem || capDisk) && (
         <div className="cap">
           <div className="ct">{t.wiz_cap_h}</div>
-          {[[t.wiz_cap_mem, capMem], [t.wiz_cap_disk, capDisk]].filter(([, c]) => c).map(([label, c]) => (
-            <div className="row" key={label}>
+          {[[t.wiz_cap_mem, capMem, "mem"], [t.wiz_cap_disk, capDisk, "disk"]].filter(([, c]) => c).map(([label, c, key]) => (
+            <div className="row" key={label} data-testid={`wiz-cap-${key}`} data-add={c.add}>
               <div className="h"><span>{label}</span><b>{fmtInt(c.before, lang)}% → {fmtInt(Math.min(999, c.after), lang)}%</b></div>
               <div className="bar2">
                 <i className={c.over ? "over" : "add"} style={{ width: `${Math.min(100, c.after)}%` }} />
@@ -434,9 +448,14 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
                 {purpose !== "search" && ["warm", "cold"].map(tier => (
                   <TierCard key={tier} tier={tier} tiers={tiers} onChange={setTiers} zones={zones} defaults={tierDefaults} errors={tierErr} lang={lang} />
                 ))}
+                {DEDICATED.map(kind => (
+                  <DedicatedCard key={kind} kind={kind} value={dedicated[kind]} defaults={tierDefaults} errors={tierErr} lang={lang}
+                    onChange={v => setDedicated(d => ({ ...d, [kind]: v }))} />
+                ))}
               </div>
               {masters && <MastersLine defaults={tierDefaults} cpu={mastersCpu} onCpu={setMastersCpu} errors={tierErr} lang={lang} />}
-              <DashboardsLine defaults={tierDefaults} cpu={dashCpu} onCpu={setDashCpu} errors={tierErr} lang={lang} />
+              <DashboardsLine defaults={tierDefaults} cpu={dashCpu} onCpu={setDashCpu} memory={dashMem} onMemory={setDashMem}
+                replicas={dashReplicas} onReplicas={setDashReplicas} errors={tierErr} lang={lang} />
               {tiered && <LifecycleLine tiers={tiers} errors={tierErr} lang={lang} />}
               {/* The risks of THIS choice, where the choice is made. */}
               <div style={{ marginTop: 18 }}>
