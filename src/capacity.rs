@@ -95,6 +95,43 @@ pub fn server_rooms(nodes: &[NodeCapacity], longhorn: bool) -> Vec<ServerRoom> {
         .collect()
 }
 
+/// `rooms` with what a save's changed pools already hold given back, server
+/// by server: the operator deletes a pod before it recreates it, so a pool
+/// re-applied a little bigger needs only the difference where it runs. A
+/// server not among the rooms (not one a deployment can use) is ignored.
+pub fn with_give_back(
+    rooms: &[ServerRoom],
+    back: &BTreeMap<String, (u64, u64)>,
+) -> Vec<ServerRoom> {
+    rooms
+        .iter()
+        .map(|r| {
+            let (cpu, mem) = back.get(&r.name).copied().unwrap_or((0, 0));
+            ServerRoom {
+                name: r.name.clone(),
+                cpu_millis: r.cpu_millis + cpu,
+                mem_bytes: r.mem_bytes + mem,
+            }
+        })
+        .collect()
+}
+
+/// What one pod's containers request, CPU in millicores and memory in bytes.
+pub(crate) fn pod_request(spec: &k8s_openapi::api::core::v1::PodSpec) -> (u64, u64) {
+    let (mut cpu, mut mem) = (0u64, 0u64);
+    for c in &spec.containers {
+        if let Some(req) = c.resources.as_ref().and_then(|r| r.requests.as_ref()) {
+            if let Some(q) = req.get("cpu") {
+                cpu += parse_cpu_millis(&q.0);
+            }
+            if let Some(q) = req.get("memory") {
+                mem += parse_qty_bytes(&q.0);
+            }
+        }
+    }
+    (cpu, mem)
+}
+
 /// One pod a create or save would start: its pool (`nodes`, `warm`, …,
 /// `dashboards`) and what it requests.
 #[derive(Clone, Debug, PartialEq)]
@@ -450,17 +487,7 @@ async fn pod_requests(client: &Client) -> Result<BTreeMap<String, (u64, u64)>> {
                 continue;
             }
         }
-        let (mut cpu, mut mem) = (0u64, 0u64);
-        for c in &spec.containers {
-            if let Some(req) = c.resources.as_ref().and_then(|r| r.requests.as_ref()) {
-                if let Some(q) = req.get("cpu") {
-                    cpu += parse_cpu_millis(&q.0);
-                }
-                if let Some(q) = req.get("memory") {
-                    mem += parse_qty_bytes(&q.0);
-                }
-            }
-        }
+        let (cpu, mem) = pod_request(&spec);
         let e = out.entry(node).or_default();
         e.0 += cpu;
         e.1 += mem;
@@ -711,6 +738,23 @@ mod tests {
             ("nodes", 0, 0)
         );
         assert_eq!(fit(&[], &[]), Ok(()));
+    }
+
+    /// A save's changed pool gives back what its own pods request on the
+    /// servers they run on: re-applying it a little bigger fits when the
+    /// server has that much more, though it looks full.
+    #[test]
+    fn a_changed_pool_gets_its_own_requests_back() {
+        let rooms = [room("a", 200, 64 * GI)];
+        let back = BTreeMap::from([
+            ("a".to_string(), (1000, 2 * GI)),
+            ("gone".to_string(), (500, GI)),
+        ]);
+        let pod = [pod("warm", 1100, 2 * GI)];
+        assert!(fit(&rooms, &pod).is_err());
+        let given = with_give_back(&rooms, &back);
+        assert_eq!(given, vec![room("a", 1200, 66 * GI)]);
+        assert_eq!(fit(&given, &pod), Ok(()));
     }
 
     #[test]

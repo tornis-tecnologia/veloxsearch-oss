@@ -2030,6 +2030,16 @@ mod server {
         }
     }
 
+    /// An apply's error as the API answers it: the fit's refusal (the pods
+    /// do not fit the servers' free room, ADR-077 amendment 3) is a 400 with
+    /// its own text; anything else is the K8s layer's 500.
+    fn apply_error(e: anyhow::Error) -> ApiError {
+        match e.downcast_ref::<crate::capacity::FitError>() {
+            Some(fit) => ApiError::bad_request(fit.to_string()),
+            None => ApiError::internal(e),
+        }
+    }
+
     /// #139: a create is whole or gone — never "error" AND "created". When
     /// `create` fails part-way (the CR is in, a route is not), `roll_back`
     /// removes what it wrote before the error is answered, so a retry cannot
@@ -2047,9 +2057,14 @@ mod server {
             return Ok(());
         };
         match roll_back().await {
-            Ok(()) => Err(ApiError::internal(format!(
-                "{e:#} — the deployment was rolled back; nothing was created"
-            ))),
+            Ok(()) => match e.downcast_ref::<crate::capacity::FitError>() {
+                Some(fit) => Err(ApiError::bad_request(format!(
+                    "{fit} — nothing was created"
+                ))),
+                None => Err(ApiError::internal(format!(
+                    "{e:#} — the deployment was rolled back; nothing was created"
+                ))),
+            },
             Err(r) => {
                 tracing::error!("rolling back a failed create: {r:#}");
                 Err(ApiError::internal(format!(
@@ -2239,7 +2254,7 @@ mod server {
         refuse_unroutable_access().await?;
         crate::k8s::create_cluster(&dep, &req.size, &purpose, ov)
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(apply_error)?;
         // Re-apply the purpose profile (idempotent). A save can change purpose
         // on a live deployment: retention windows move, and switching TO search
         // must honor "no agents" by removing any that are running (data kept).
@@ -4239,6 +4254,29 @@ mod server {
             assert_eq!(rooms_for(true, Some(Err(anyhow::anyhow!("x")))), None);
             assert_eq!(rooms_for(true, Some(Ok(vec![r("a")]))), Some(vec![r("a")]));
             assert_eq!(rooms_for(true, Some(Ok(vec![]))), Some(vec![]));
+        }
+
+        /// A create or save whose pods do not fit is the caller's to change:
+        /// a 400 with the fit's text, not a 500 (ADR-077 amendment 3).
+        #[test]
+        fn a_fit_refusal_is_a_400() {
+            let fit = crate::capacity::FitError {
+                pool: "warm".into(),
+                pods: 2,
+                cpu_millis: 4000,
+                mem_bytes: 1 << 30,
+                max_cpu_millis: 3000,
+                max_mem_bytes: 1 << 30,
+            };
+            let e = apply_error(anyhow::Error::new(fit).context("applying"));
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+            assert!(
+                e.message.starts_with("warm: not enough free CPU"),
+                "{}",
+                e.message
+            );
+            let other = apply_error(anyhow::anyhow!("boom"));
+            assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
         }
 
         #[test]
