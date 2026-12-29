@@ -956,6 +956,10 @@ pub struct CreateOverrides {
     /// `None` keeps what the CR carries (a save) or the default (a create).
     pub dashboards_memory: Option<String>,
     pub dashboards_replicas: Option<u32>,
+    /// The dedicated ML / coordinating pools the request adds or resizes
+    /// (`Some`) or removes (`None`, a save only), already checked by
+    /// `api::parse_dedicated` (amendment 4). Absent = untouched.
+    pub dedicated: BTreeMap<crate::topology::PoolKind, Option<crate::topology::TierSize>>,
 }
 
 /// The zones an apply renders for: a new deployment's request, or what an
@@ -1283,6 +1287,14 @@ pub async fn create_cluster(
     labels.insert(LABEL_PURPOSE.to_string(), purpose.to_string());
 
     let before = existing_topology.clone();
+    // Amendment 4: a dedicated pool's disk obeys the hot pool's resize
+    // guard; the StorageClass is asked only when one grows.
+    let sc_allows = if dedicated_disk_grows(before.as_ref(), &ov.dedicated) {
+        crate::bootstrap::deployment_sc_allows_expansion(&client).await?
+    } else {
+        None
+    };
+    dedicated_disk_check(before.as_ref(), &ov.dedicated, sc_allows)?;
     let topology = topology_for_apply(
         existing_topology,
         new_tiers.as_ref().map(|(set, _)| set),
@@ -1293,6 +1305,7 @@ pub async fn create_cluster(
         zones,
         name,
         &ov.cpu,
+        &ov.dedicated,
     )?;
     let (dash_cpu, dash_cpu_limit) =
         dashboards_cpu_for_apply(existing.as_ref().map(|o| &o.data), &ov.cpu);
@@ -5536,20 +5549,81 @@ fn topology_for_apply(
     zones: u32,
     name: &str,
     cpu: &crate::tiers::CpuMap,
+    dedicated: &BTreeMap<crate::topology::PoolKind, Option<crate::topology::TierSize>>,
 ) -> Result<crate::topology::Topology> {
+    use crate::topology::PoolKind;
+    let new_size = |kind: PoolKind| dedicated.get(&kind).and_then(Option::as_ref);
     let topology = match (existing, new_tiers) {
         // A save never rewrites a CPU it was not given (amendment 3): the
         // Config form sends the hot CPU in `cpu` when it changes — following
         // the preset or the memory there — so the size preset (all the form
         // otherwise knows) cannot restart every hot node on a no-change save.
-        (Some(t), _) => t.with_hot(replicas, disk, mem, None),
-        (None, Some(set)) => crate::topology::Topology::tiered(set).with_zones(zones, name),
+        // Its dedicated pools (amendment 4) are added, resized or removed as
+        // named, a new one spread over the zones the CR already has.
+        (Some(t), _) => {
+            let mut t = t.with_hot(replicas, disk, mem, None);
+            for (kind, size) in dedicated {
+                t = match size {
+                    Some(size) => t.with_dedicated(*kind, size, zones, name)?,
+                    None => t.without(*kind)?,
+                };
+            }
+            t
+        }
+        (None, Some(set)) => crate::topology::Topology::tiered(set)
+            .with_new_dedicated(new_size(PoolKind::Ml), new_size(PoolKind::Coord))
+            .with_zones(zones, name),
         (None, None) => {
             crate::topology::Topology::untiered(replicas, disk, mem, sizing_cpu.0, sizing_cpu.1)
+                .with_new_dedicated(new_size(PoolKind::Ml), new_size(PoolKind::Coord))
                 .with_zones(zones, name)
         }
     };
     topology.with_cpu(cpu)
+}
+
+/// Whether a save grows a dedicated pool's disk — the only case that needs
+/// the StorageClass asked whether volumes expand.
+fn dedicated_disk_grows(
+    before: Option<&crate::topology::Topology>,
+    dedicated: &BTreeMap<crate::topology::PoolKind, Option<crate::topology::TierSize>>,
+) -> bool {
+    let Some(before) = before else {
+        return false;
+    };
+    dedicated.iter().any(|(kind, size)| {
+        let was = before.pools().iter().find(|p| p.kind == *kind);
+        match (was, size) {
+            (Some(p), Some(s)) => {
+                crate::capacity::parse_qty_bytes(&s.disk)
+                    > crate::capacity::parse_qty_bytes(&p.disk)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The resize guard (#16) on every dedicated pool a save resizes: a disk
+/// never shrinks, and grows only where volumes expand. A refusal is the
+/// request's ([`crate::topology::PoolEditError`], a 400).
+fn dedicated_disk_check(
+    before: Option<&crate::topology::Topology>,
+    dedicated: &BTreeMap<crate::topology::PoolKind, Option<crate::topology::TierSize>>,
+    sc_allows_expansion: Option<bool>,
+) -> Result<()> {
+    let Some(before) = before else {
+        return Ok(());
+    };
+    for (kind, size) in dedicated {
+        let (Some(was), Some(size)) = (before.pools().iter().find(|p| p.kind == *kind), size)
+        else {
+            continue;
+        };
+        disk_resize_check(&was.disk, &size.disk, sc_allows_expansion).map_err(|e| {
+            crate::topology::PoolEditError(format!("{} pool: {e:#}", kind.component()))
+        })?;
+    }
+    Ok(())
 }
 
 /// `spec.dashboards` as `create_cluster` applies it. Pure, so the rendering
@@ -11812,9 +11886,82 @@ mod tests {
             1,
             "x",
             cpu,
+            &BTreeMap::new(),
         )
         .unwrap()
         .render(&node_persistence(true))
+    }
+
+    fn ml_size(nodes: u32, disk: &str) -> crate::topology::TierSize {
+        crate::topology::TierSize {
+            nodes,
+            memory: "4Gi".into(),
+            disk: disk.into(),
+            cpu: None,
+        }
+    }
+
+    /// ADR-077 amendment 4: a create adds the dedicated pool, and a CPU named
+    /// for it in the same request is its CPU; a save's `null` removes it.
+    #[test]
+    fn topology_for_apply_adds_dedicated_on_create() {
+        use crate::tiers::{CpuMap, CpuPool};
+        use crate::topology::PoolKind;
+        let ded = BTreeMap::from([(PoolKind::Ml, Some(ml_size(1, "20Gi")))]);
+        let cpu: CpuMap = [(
+            CpuPool::Pool(PoolKind::Ml),
+            ("3".to_string(), "6".to_string()),
+        )]
+        .into();
+        let t = topology_for_apply(
+            None,
+            None,
+            3,
+            "30Gi",
+            "4Gi",
+            ("1", "2"),
+            1,
+            "abc",
+            &cpu,
+            &ded,
+        )
+        .unwrap();
+        let ml = t.pools().iter().find(|p| p.kind == PoolKind::Ml).unwrap();
+        assert_eq!((ml.cpu_request.as_str(), ml.cpu_limit.as_str()), ("3", "6"));
+        let cr = serde_json::json!({ "spec": { "nodePools": t.render(&node_persistence(false)) } });
+        let read = crate::topology::Topology::from_cr(&cr).unwrap();
+        let gone = topology_for_apply(
+            read,
+            None,
+            3,
+            "30Gi",
+            "4Gi",
+            ("1", "2"),
+            1,
+            "abc",
+            &CpuMap::new(),
+            &BTreeMap::from([(PoolKind::Ml, None)]),
+        )
+        .unwrap();
+        assert!(gone.pools().iter().all(|p| p.kind != PoolKind::Ml));
+    }
+
+    /// A dedicated pool's disk only grows, like the hot pool's (#16) — and a
+    /// refusal is the request's fault (a 400).
+    #[test]
+    fn a_dedicated_disk_never_shrinks() {
+        use crate::topology::PoolKind;
+        let before = crate::topology::Topology::untiered(3, "30Gi", "4Gi", "1", "2")
+            .with_new_dedicated(Some(&ml_size(1, "20Gi")), None);
+        let ded = |disk: &str| BTreeMap::from([(PoolKind::Ml, Some(ml_size(1, disk)))]);
+        let e = dedicated_disk_check(Some(&before), &ded("10Gi"), None).unwrap_err();
+        assert!(e.to_string().contains("cannot shrink"), "{e}");
+        assert!(e.downcast_ref::<crate::topology::PoolEditError>().is_some());
+        assert!(dedicated_disk_check(Some(&before), &ded("30Gi"), Some(false)).is_err());
+        assert!(dedicated_disk_check(Some(&before), &ded("30Gi"), None).is_ok());
+        assert!(dedicated_disk_grows(Some(&before), &ded("30Gi")));
+        assert!(!dedicated_disk_grows(Some(&before), &ded("20Gi")));
+        assert!(!dedicated_disk_grows(None, &ded("30Gi")));
     }
 
     #[test]

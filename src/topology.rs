@@ -702,7 +702,11 @@ impl Topology {
                 continue;
             };
             let Some(p) = self.pools.iter_mut().find(|p| p.kind == kind) else {
-                bail!("the deployment has no {:?} pool", kind.component());
+                return Err(PoolEditError(format!(
+                    "cpu: the deployment has no {:?} pool",
+                    kind.component()
+                ))
+                .into());
             };
             p.cpu_request = request.clone();
             p.cpu_limit = limit.clone();
