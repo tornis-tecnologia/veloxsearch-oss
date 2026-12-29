@@ -600,6 +600,15 @@ pub struct ResUse {
     pub requested: Option<u64>,
 }
 
+/// What one server has free for a new pod: allocatable less what its pods
+/// request less the system's margin ([`crate::capacity::server_rooms`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerRoom {
+    pub name: String,
+    pub cpu_millis: u64,
+    pub mem_bytes: u64,
+}
+
 /// One K3S node's capacity & health. `host_disk`/`storage` are `None` when the
 /// kubelet Summary API / Longhorn are unavailable (panel shows "n/d").
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -656,10 +665,11 @@ pub struct ClusterCapacity {
     /// ([`crate::capacity::servers`]); the wizard offers zones only from 2.
     #[serde(default)]
     pub servers: u32,
-    /// The allocatable CPU of the biggest of those servers, millicores
-    /// ([`crate::capacity::max_server_cpu`]): the wizard's CPU ceiling.
+    /// What each of those servers has free for a new pod, after the margin
+    /// kept for the system ([`crate::capacity::server_rooms`]): what the
+    /// wizard and Config tab fit a request into (ADR-077 amendment 3).
     #[serde(default)]
-    pub max_server_cpu_millis: u64,
+    pub rooms: Vec<ServerRoom>,
 }
 
 /// Cluster conformity per ADR-014: which prerequisites are present/serving.
@@ -1371,7 +1381,11 @@ mod server {
         let cpu = cpu.unwrap_or_default();
         let typed = cpu.values().any(|v| !v.trim().is_empty());
         let listed = if scope.is_admin() && typed {
-            Some(crate::capacity::cluster_max_server_cpu().await)
+            Some(
+                crate::capacity::cluster_rooms()
+                    .await
+                    .map(|r| r.iter().map(|x| x.cpu_millis).max().unwrap_or(0)),
+            )
         } else {
             None
         };
