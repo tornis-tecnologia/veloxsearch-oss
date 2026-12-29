@@ -595,26 +595,35 @@ function fmtCpu(m) {
   return frac % 10 === 0 ? `${whole}.${frac / 10}` : `${whole}.${String(frac).padStart(2, "0")}`;
 }
 
-/** Whether `pods` ({pool, cpu, mem}) fit `rooms` (`cluster_capacity.rooms`):
- *  `capacity::fit` to the letter — best fit, largest first, each pod on the
- *  server with the least CPU left that still has room for its CPU and its
- *  memory. `null` = fits; else the first pod with nowhere to go. */
+/** Whether `pods` ({pool, cpu, mem, spread}) fit `rooms`
+ *  (`cluster_capacity.rooms`): `capacity::fit` to the letter — best fit,
+ *  largest first, each pod on the server with the least CPU left that still
+ *  has room for its CPU and its memory; a spread pod (a zoned pool) only on a
+ *  server holding the fewest of its pool. `null` = fits; else the first pod
+ *  with nowhere to go, with the largest rooms as listed. */
 export function fitPods(rooms, pods) {
   const left = rooms.map(r => ({ cpu: r.cpu_millis, mem: r.mem_bytes }));
+  const held = new Map();
+  const count = (pool, i) => held.get(`${pool}\u0000${i}`) || 0;
   const order = [...pods].sort((a, b) => (b.cpu - a.cpu) || (b.mem - a.mem));
   for (const p of order) {
-    let best = null;
-    for (const l of left) {
-      if (l.cpu >= p.cpu && l.mem >= p.mem && (!best || l.cpu < best.cpu || (l.cpu === best.cpu && l.mem < best.mem))) best = l;
-    }
-    if (!best) {
+    const fewest = left.length ? Math.min(...left.map((_, i) => count(p.pool, i))) : 0;
+    let best = -1;
+    left.forEach((l, i) => {
+      if (l.cpu < p.cpu || l.mem < p.mem) return;
+      if (p.spread && count(p.pool, i) !== fewest) return;
+      if (best < 0 || l.cpu < left[best].cpu || (l.cpu === left[best].cpu && l.mem < left[best].mem)) best = i;
+    });
+    if (best < 0) {
       return {
         pool: p.pool, pods: pods.filter(q => q.pool === p.pool).length, cpu: p.cpu, mem: p.mem,
-        maxCpu: Math.max(0, ...left.map(l => l.cpu)), maxMem: Math.max(0, ...left.map(l => l.mem)),
+        maxCpu: Math.max(0, ...rooms.map(r => r.cpu_millis)), maxMem: Math.max(0, ...rooms.map(r => r.mem_bytes)),
+        spread: !!p.spread && left.some(l => l.cpu >= p.cpu && l.mem >= p.mem),
       };
     }
-    best.cpu -= p.cpu;
-    best.mem -= p.mem;
+    left[best].cpu -= p.cpu;
+    left[best].mem -= p.mem;
+    held.set(`${p.pool}\u0000${best}`, count(p.pool, best) + 1);
   }
   return null;
 }
@@ -628,11 +637,13 @@ const DASHBOARDS_MEM = "512Mi";
  *  shown; one Dashboards pod. */
 export function wizardPods({ hot, tiers, tiered, showMasters, masters, dashboards, defaults, zones = 1 }) {
   const out = [];
-  const add = (pool, n, cpu, mem) => {
+  // Zones spread every OpenSearch pool one per server (`Topology::demand`).
+  const spread = zones > 1;
+  const add = (pool, n, cpu, mem, spreads = spread) => {
     const c = cpuMillis(cpu);
     const m = qtyBytes(mem);
     if (!c || Number.isNaN(c) || !m || !(n > 0)) return;
-    for (let i = 0; i < n; i++) out.push({ pool, cpu: c, mem: m });
+    for (let i = 0; i < n; i++) out.push({ pool, cpu: c, mem: m, spread: spreads });
   };
   const eff = (typed, suggestion) => normCpu(typed) || suggestion;
   add("nodes", (int(hot.nodes) || 0) * zones, eff(hot.cpu, hotCpuSuggestion(hot, tiered, defaults)), hot.memory);
@@ -643,7 +654,7 @@ export function wizardPods({ hot, tiers, tiered, showMasters, masters, dashboard
     add(tier, (int(row.nodes) || 0) * zones, eff(row.cpu, derivedCpu(row.memory, r.gb_per_vcpu, defaults.min_cpu_millis)), row.memory);
   });
   if (showMasters) add("masters", defaults.masters.count, eff(masters, mastersCpuSuggestion(defaults)), defaults.masters.memory);
-  add("dashboards", 1, eff(dashboards, defaults.dashboards.cpu), DASHBOARDS_MEM);
+  add("dashboards", 1, eff(dashboards, defaults.dashboards.cpu), DASHBOARDS_MEM, false);
   return out;
 }
 
@@ -653,6 +664,9 @@ export function fitErrors(fit, t, lang) {
   if (!fit) return {};
   const key = fit.pool === "nodes" ? "hot" : fit.pool;
   const label = { hot: t.tier_hot, warm: t.tier_warm, cold: t.tier_cold, masters: t.tier_masters_label, dashboards: "Dashboards" }[key] || key;
+  if (fit.spread) {
+    return { [`${key}.fit`]: fill(t.fit_err_spread, label, fit.pods, fmtCpu(fit.cpu), fmtQty(String(fit.mem), lang)) };
+  }
   const cpuShort = fit.cpu > fit.maxCpu, memShort = fit.mem > fit.maxMem;
   const short = cpuShort && memShort ? t.fit_short_both : cpuShort ? t.fit_short_cpu : memShort ? t.fit_short_mem : t.fit_short_one;
   return {

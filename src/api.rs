@@ -689,8 +689,10 @@ pub struct ClusterCapacity {
     /// What each of those servers has free for a new pod, after the margin
     /// kept for the system ([`crate::capacity::server_rooms`]): what the
     /// wizard and Config tab fit a request into (ADR-077 amendment 3).
+    /// `None` when what the pods request could not be read: the servers
+    /// would look empty, so the forms show no room and run no fit.
     #[serde(default)]
-    pub rooms: Vec<ServerRoom>,
+    pub rooms: Option<Vec<ServerRoom>>,
 }
 
 /// Cluster conformity per ADR-014: which prerequisites are present/serving.
@@ -1373,37 +1375,6 @@ mod server {
         }
     }
 
-    /// What the servers have free, for the fit of a create or save (ADR-077
-    /// amendment 3): an admin's only (a tenant never costs a cluster-wide
-    /// listing and never sees the servers, ADR-044), and only when that
-    /// listing worked — a capacity read that failed skips the fit rather than
-    /// failing the request: the scheduler still refuses what cannot fit.
-    pub fn rooms_for(
-        admin: bool,
-        listed: Option<anyhow::Result<Vec<ServerRoom>>>,
-    ) -> Option<Vec<ServerRoom>> {
-        if !admin {
-            return None;
-        }
-        match listed? {
-            Ok(rooms) => Some(rooms),
-            Err(e) => {
-                tracing::warn!("fit skipped: could not read the servers' free room: {e:#}");
-                None
-            }
-        }
-    }
-
-    /// The servers' free room for this caller, listed only for an admin.
-    async fn rooms_of_request(scope: &Scope) -> Option<Vec<ServerRoom>> {
-        let listed = if scope.is_admin() {
-            Some(crate::capacity::cluster_rooms().await)
-        } else {
-            None
-        };
-        rooms_for(scope.is_admin(), listed)
-    }
-
     /// The request's `cpu` map, checked (floors, unknown keys → 400).
     fn cpu_of_request(
         cpu: Option<std::collections::BTreeMap<String, String>>,
@@ -1596,7 +1567,7 @@ mod server {
             zones: 1,
             // Set by both handlers from the request's `cpu` map (amendment 3).
             cpu: crate::tiers::CpuMap::new(),
-            rooms: None,
+            fit: false,
         })
     }
 
@@ -2140,7 +2111,8 @@ mod server {
         ov.zones = zones;
         // ADR-077 amendment 3: a CPU per pool, checked before anything exists.
         ov.cpu = cpu_of_request(req.cpu.clone())?;
-        ov.rooms = rooms_of_request(&scope).await;
+        // The fit is an admin's (a tenant never sees the servers, ADR-044).
+        ov.fit = scope.is_admin();
         // ADR-077 amendment 1: data tiers, checked before anything exists. The
         // lifecycle's total is the retention, so a different retention in the
         // same request is a contradiction, not a choice.
@@ -2260,7 +2232,8 @@ mod server {
         // ADR-077 amendment 3: the CPU of the pools the form changed, and
         // only those; every other pool keeps its CPU as read.
         ov.cpu = cpu_of_request(req.cpu.clone())?;
-        ov.rooms = rooms_of_request(&scope).await;
+        // The fit is an admin's (a tenant never sees the servers, ADR-044).
+        ov.fit = scope.is_admin();
         // ADR-062: a save keeps the deployment's retention — except when it
         // changes the purpose, whose default is what the user just picked.
         let before = crate::k8s::retention_of(&dep)
@@ -4264,22 +4237,6 @@ mod server {
             assert_eq!(zones_check(Some(1), 3, false), Ok(1));
         }
 
-        /// The servers' free room is listed for an admin only (a tenant never
-        /// costs a cluster-wide listing, ADR-044), and a listing that failed
-        /// skips the fit rather than failing the request.
-        #[test]
-        fn rooms_only_for_an_admin() {
-            let r = |n: &str| crate::api::ServerRoom {
-                name: n.into(),
-                cpu_millis: 1000,
-                mem_bytes: 1,
-            };
-            assert_eq!(rooms_for(false, None), None);
-            assert_eq!(rooms_for(true, Some(Err(anyhow::anyhow!("x")))), None);
-            assert_eq!(rooms_for(true, Some(Ok(vec![r("a")]))), Some(vec![r("a")]));
-            assert_eq!(rooms_for(true, Some(Ok(vec![]))), Some(vec![]));
-        }
-
         /// A create or save whose pods do not fit is the caller's to change:
         /// a 400 with the fit's text, not a 500 (ADR-077 amendment 3).
         #[test]
@@ -4291,6 +4248,7 @@ mod server {
                 mem_bytes: 1 << 30,
                 max_cpu_millis: 3000,
                 max_mem_bytes: 1 << 30,
+                spread: false,
             };
             let e = apply_error(anyhow::Error::new(fit).context("applying"));
             assert_eq!(e.status, StatusCode::BAD_REQUEST);

@@ -679,13 +679,15 @@ impl Topology {
     }
 
     /// The pods this topology starts, for the fit (ADR-077 amendment 3): one
-    /// per replica, at its CPU request and memory. Against `before` (a save)
+    /// per replica, at its CPU request and memory, spread one per server when
+    /// the deployment has zones (`spread`). Against `before` (a save)
     /// only the pools whose CPU, memory or replica count changed, and those
     /// the operator rolls give their current pods back (the second list): a
     /// pool that did not change starts nothing.
     pub fn demand(
         &self,
         before: Option<&Topology>,
+        spread: bool,
     ) -> (Vec<crate::capacity::PodDemand>, Vec<PoolKind>) {
         let res = |p: &Pool| {
             (
@@ -707,6 +709,7 @@ impl Topology {
                 pool: p.kind.component().to_string(),
                 cpu_millis,
                 mem_bytes,
+                spread,
             }));
         }
         (pods, back)
@@ -1314,7 +1317,7 @@ mod tests {
     #[test]
     fn a_new_topology_demands_every_pod() {
         let t = six_nodes();
-        let (pods, back) = t.demand(None);
+        let (pods, back) = t.demand(None, false);
         assert!(back.is_empty());
         let count = |pool: &str| pods.iter().filter(|p| p.pool == pool).count();
         assert_eq!((count("nodes"), count("warm"), count("masters")), (3, 3, 3));
@@ -1329,7 +1332,7 @@ mod tests {
     #[test]
     fn a_save_with_no_resource_change_demands_nothing() {
         let t = six_nodes();
-        let (pods, back) = t.clone().demand(Some(&t));
+        let (pods, back) = t.clone().demand(Some(&t), false);
         assert!(pods.is_empty() && back.is_empty(), "{pods:?} {back:?}");
     }
 
@@ -1344,7 +1347,7 @@ mod tests {
                 "2",
             )]))
             .unwrap();
-        let (pods, back) = after.demand(Some(&before));
+        let (pods, back) = after.demand(Some(&before), true);
         assert_eq!(back, vec![PoolKind::Warm]);
         assert_eq!(pods.len(), 3);
         assert!(pods
