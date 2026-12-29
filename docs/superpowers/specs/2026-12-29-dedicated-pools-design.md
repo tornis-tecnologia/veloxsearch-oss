@@ -3,7 +3,9 @@
 Status: approved 2026-12-29. Part of #288 (it is the #292 create scope minus
 the masters, plus the #293 day-2 scope for these pools). Two stacked PRs on
 `feat/pool-cpu-day2` (PR D): PR E `feat/pool-dedicated` (create),
-PR F `feat/pool-dedicated-day2` (Config tab).
+PR F `feat/pool-dedicated-day2` (Config tab). PR E carries the whole
+backend, save included (one `create_cluster` serves both); PR F is the
+Config tab on top of it.
 
 ## Intent
 
