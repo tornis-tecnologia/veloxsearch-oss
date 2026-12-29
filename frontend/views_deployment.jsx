@@ -38,7 +38,8 @@ import { relAge } from "./views_status.jsx";
 import { Popup } from "./alerts.jsx";
 import {
   lifecycleWalk, normCpu, cpuError, cpuLimit, cpuMillis, presetRequest, derivedCpu, TIER_DEFAULTS_FALLBACK,
-  qtyBytes, fitPods, fitErrors, RoomLine,
+  qtyBytes, fitPods, fitErrors, RoomLine, DEDICATED, openDedicated, dedicatedCpuSuggestion, dedicatedErrors,
+  dashboardsErrors, dashboardsPayload,
 } from "./views_create_tiers.jsx";
 
 function fmt(s, ...args) {
@@ -677,6 +678,9 @@ function NextUiPanel({ d, lang, onToast, locked }) {
   );
 }
 
+/** The fields of a dedicated pool's row the Config tab edits (amendment 4). */
+const DED_FIELDS = ["nodes", "memory", "disk"];
+
 function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestartRequest }) {
   const t = STR[lang];
   const preset = sizeMeta(d.size);
@@ -697,6 +701,11 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
   // What the servers have free (ADR-077 amendment 3, the fit). Admin only:
   // a tenant gets a 403 and no fit here (the server is its stop).
   const [rooms, setRooms] = useState(null);
+  // Dedicated ML / coordinating pools (ADR-077 amendment 4), by kind:
+  // undefined = untouched, null = removed, an object = the size as typed
+  // ({nodes, memory, disk} strings). Dashboards' memory / replicas as typed.
+  const [ded, setDed] = useState({});
+  const [dashEdit, setDashEdit] = useState({});
   useEffect(() => {
     let live = true;
     API.clusterCapacity()
@@ -726,11 +735,34 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
 
   const base = ["small", "medium", "large"].includes(d.size) ? d.size : "small";
 
-  // The resources table: every pool the CR has, then Dashboards.
+  // The resources table: every pool the CR has, then Dashboards. The
+  // dedicated ML / coordinating rows (ADR-077 amendment 4) are edited in
+  // place, an added one has no row in `d.pools`; `was` is what a row runs
+  // with now (null for an added pool).
   const minCpu = TIER_DEFAULTS_FALLBACK.min_cpu_millis;
+  const defaults = TIER_DEFAULTS_FALLBACK;
+  const toInt = v => (/^\d+$/.test(String(v ?? "").trim()) ? parseInt(v, 10) : NaN);
+  const read = d.pools || [];
+  const readOf = kind => read.find(p => p.name === kind) || null;
+  const dedRow = kind => {
+    const cur = readOf(kind);
+    const e = ded[kind];
+    if (e === null || (!cur && !e)) return null;
+    const size = e || { nodes: String(cur.replicas), memory: cur.memory, disk: cur.disk };
+    // An added pool, or a memory edit, suggests the CPU its memory derives
+    // (the server's rule); untouched, the row runs what it runs.
+    const memMoved = !cur || qtyBytes(size.memory) !== qtyBytes(cur.memory);
+    return {
+      name: kind, replicas: toInt(size.nodes), memory: size.memory, disk: size.disk,
+      cpu: cur ? cur.cpu : "", cpu_limit: cur ? cur.cpu_limit : "", min: minCpu,
+      dedicated: true, edit: size, was: cur,
+      follow: memMoved ? dedicatedCpuSuggestion(size, kind, defaults) : null,
+    };
+  };
   const pools = [
-    ...(d.pools || []).map(p => ({ ...p, min: minCpu })),
-    ...(d.dashboards_cpu ? [{ name: "dashboards", replicas: null, memory: "", disk: "", cpu: d.dashboards_cpu, cpu_limit: d.dashboards_cpu_limit, min: TIER_DEFAULTS_FALLBACK.dashboards.min_cpu_millis }] : []),
+    ...read.filter(p => !DEDICATED.includes(p.name)).map(p => ({ ...p, min: minCpu, was: p })),
+    ...DEDICATED.map(dedRow).filter(Boolean),
+    ...(d.dashboards_cpu ? [{ name: "dashboards", replicas: null, memory: "", disk: "", cpu: d.dashboards_cpu, cpu_limit: d.dashboards_cpu_limit, min: TIER_DEFAULTS_FALLBACK.dashboards.min_cpu_millis, was: null }] : []),
   ];
   const tieredDep = pools.some(p => p.name === "warm" || p.name === "cold");
   const memRead = d.mem || preset.mem;
@@ -742,49 +774,83 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
     if (mem !== memRead) return derivedCpu(mem, 4, minCpu) || read;
     return read;
   };
-  const cpuShown = p => cpuTyped[p.name] ?? (p.name === "nodes" ? hotFollow(p.cpu) : p.cpu);
-  const cpuInEffect = p => normCpu(cpuTyped[p.name]) || (p.name === "nodes" ? hotFollow(p.cpu) : p.cpu);
+  const untyped = p => p.name === "nodes" ? hotFollow(p.cpu) : (p.follow || p.cpu);
+  const cpuShown = p => cpuTyped[p.name] ?? untyped(p);
+  const cpuInEffect = p => normCpu(cpuTyped[p.name]) || untyped(p);
   const sameCpu = (a, b) => { const x = cpuMillis(a); return x !== null && !Number.isNaN(x) && x === cpuMillis(b); };
   const poolLabel = n => n === "nodes" ? t.tier_hot : n === "dashboards" ? "Dashboards"
-    : n === "masters" ? t.tier_masters_short : (t[`tier_${n}`] || n);
+    : n === "masters" ? t.tier_masters_short : n === "ml" ? t.dedicated_ml : n === "coord" ? t.dedicated_coord
+    : (t[`tier_${n}`] || n);
   // A typed CPU is checked against its floor; whether it fits the servers is
   // the fit's call below.
   const cpuErrOf = p => normCpu(cpuTyped[p.name])
     ? cpuError(cpuTyped[p.name], p.min, 0, poolLabel(p.name), { ...t, tier_err_cpu: t.cfg_err_cpu })
     : null;
   const cpuErrs = Object.fromEntries(pools.map(p => [p.name, cpuErrOf(p)]).filter(([, e]) => e));
-  const cpuChanged = pools.filter(p => !sameCpu(cpuInEffect(p), p.cpu));
-  // The fit (ADR-077 amendment 3): the pods this save rolls — the pools whose
-  // CPU or (hot) memory changes, every replica, and Dashboards when its CPU
-  // changes — must fit what the servers have free. The page does not know
-  // where a pool's pods run, so their current requests are given back to the
-  // largest rooms: optimistic, and the server's exact check is the stop.
-  const memOf = p => p.name === "nodes" ? mem : p.memory;
+  // The CPU changes the confirm names: pools that run now. An added pool
+  // starts at its CPU; it is not "restarted".
+  const cpuChanged = pools.filter(p => (p.was || !p.dedicated) && !sameCpu(cpuInEffect(p), p.cpu));
+  // The dedicated rows' and Dashboards' own checks (the server's rules),
+  // and the hot pool's resize guard on a dedicated disk: never smaller.
+  const dedErrs = dedicatedErrors(
+    Object.fromEntries(DEDICATED.filter(k => ded[k]).map(k => [k, { ...ded[k], cpu: "" }])), defaults, t);
+  DEDICATED.forEach(k => {
+    const cur = readOf(k);
+    if (ded[k] && cur && qtyBytes(ded[k].disk) < qtyBytes(cur.disk)) {
+      dedErrs[`${k}.disk`] = t.disk_shrink_err.replace(/\{cur\}/g, cur.disk);
+    }
+  });
+  const dashErrs = dashboardsErrors(dashEdit, defaults, t);
+  const dashReplicasRead = d.dashboards_replicas || 1;
+  const dashReplicas = toInt(dashEdit.replicas) || dashReplicasRead;
+  const dashMem = String(dashEdit.memory || "").trim() || d.dashboards_memory || TIER_DEFAULTS_FALLBACK.dashboards.memory;
+  const dashChanged = (String(dashEdit.memory || "").trim() !== "" && qtyBytes(dashEdit.memory) !== qtyBytes(d.dashboards_memory))
+    || (String(dashEdit.replicas || "").trim() !== "" && toInt(dashEdit.replicas) !== dashReplicasRead);
+  const dedTouched = DEDICATED.some(k => ded[k] !== undefined);
+  // The fit (ADR-077 amendments 3 and 4): the pods this save starts — the
+  // pools whose CPU or (hot) memory changes, the dedicated pools added or
+  // resized, every replica, and Dashboards when its CPU, memory or replicas
+  // change — must fit what the servers have free. The page does not know
+  // where a pool's pods run, so their current requests are given back to
+  // the largest rooms: optimistic, and the server's exact check is the stop.
+  const memOf = p => p.name === "nodes" ? mem : p.name === "dashboards" ? dashMem : p.memory;
+  const dedMoved = p => p.dedicated && (!p.was || p.replicas !== p.was.replicas || qtyBytes(p.memory) !== qtyBytes(p.was.memory));
   const rolled = pools.filter(p => !sameCpu(cpuInEffect(p), p.cpu)
-    || (p.name === "nodes" && qtyBytes(mem) !== qtyBytes(p.memory)));
-  const demand = rolled.flatMap(p => Array.from({ length: p.name === "dashboards" ? 1 : (p.replicas || 0) }, () => ({
-    pool: p.name, cpu: cpuMillis(cpuInEffect(p)) || 0, mem: qtyBytes(p.name === "dashboards" ? "512Mi" : memOf(p)),
+    || (p.name === "nodes" && qtyBytes(mem) !== qtyBytes(p.memory))
+    || dedMoved(p)
+    || (p.name === "dashboards" && dashChanged));
+  const demand = rolled.flatMap(p => Array.from({ length: p.name === "dashboards" ? dashReplicas : (p.replicas || 0) }, () => ({
+    pool: p.name, cpu: cpuMillis(cpuInEffect(p)) || 0, mem: qtyBytes(memOf(p)),
   })));
   const given = rooms && [...rooms].sort((a, b) => b.cpu_millis - a.cpu_millis).map(r => ({ ...r }));
   if (given && given.length) {
     let i = 0;
-    rolled.filter(p => p.name !== "dashboards").forEach(p => {
-      for (let k = 0; k < (p.replicas || 0); k++, i++) {
+    rolled.filter(p => p.name !== "dashboards" && p.was).forEach(p => {
+      for (let k = 0; k < (p.was.replicas || 0); k++, i++) {
         const r = given[i % given.length];
-        r.cpu_millis += cpuMillis(p.cpu) || 0;
-        r.mem_bytes += qtyBytes(p.memory);
+        r.cpu_millis += cpuMillis(p.was.cpu) || 0;
+        r.mem_bytes += qtyBytes(p.was.memory);
       }
     });
   }
   const fit = given && demand.length ? fitPods(given, demand) : null;
   const fitErr = Object.values(fitErrors(fit, t, lang))[0] || null;
-  const cpuInvalid = Object.keys(cpuErrs).length > 0 || !!fitErr;
+  // A save that takes the deployment above 5 OpenSearch nodes without
+  // dedicated masters proceeds — moving the cluster manager is not a save's
+  // (#294) — and says masters are recommended.
+  const nodesAfter = pools.filter(p => p.name !== "masters" && p.name !== "dashboards")
+    .reduce((n, p) => n + (p.name === "nodes" ? (d.hot_replicas || 0) : (p.replicas || 0)), 0);
+  const mastersHint = dedTouched && !readOf("masters") && nodesAfter > TIER_DEFAULTS_FALLBACK.masters.above;
+  const formErrs = [...Object.values(cpuErrs).map(e => e.text), ...Object.values(dedErrs), ...Object.values(dashErrs)];
+  const cpuInvalid = formErrs.length > 0 || !!fitErr;
 
   const dirty = size !== base
     || mem !== (d.mem || preset.mem)
     || disk !== (d.disk || preset.disk)
     || extra !== (d.extra_config || "")
-    || cpuChanged.length > 0;
+    || cpuChanged.length > 0
+    || dedTouched
+    || dashChanged;
 
   function reset() {
     setSize(base);
@@ -792,6 +858,8 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
     setDisk(d.disk || preset.disk);
     setExtra(d.extra_config || "");
     setCpuTyped({});
+    setDed({});
+    setDashEdit({});
   }
 
   async function save() {
@@ -806,7 +874,17 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
         monitors: (d.monitors || []).join(","),
         // Only the pools whose CPU changes (ADR-077 am. 3): the server keeps
         // every other pool's CPU as read, so nothing else restarts for it.
-        cpu: cpuChanged.length ? Object.fromEntries(cpuChanged.map(p => [p.name, normCpu(cpuInEffect(p))])) : null,
+        // An added dedicated pool sends a CPU only when one was typed: the
+        // server derives the rest from its memory.
+        cpu: (() => {
+          const named = [...cpuChanged, ...pools.filter(p => p.dedicated && !p.was && normCpu(cpuTyped[p.name]))];
+          return named.length ? Object.fromEntries(named.map(p => [p.name, normCpu(cpuInEffect(p))])) : null;
+        })(),
+        // ADR-077 amendment 4: the dedicated pools added, resized (null =
+        // removed), and only the Dashboards fields that change.
+        dedicated: dedTouched ? Object.fromEntries(DEDICATED.filter(k => ded[k] !== undefined).map(k => [k,
+          ded[k] === null ? null : { nodes: toInt(ded[k].nodes), memory: ded[k].memory.trim(), disk: ded[k].disk.trim() }])) : null,
+        dashboards: dashChanged ? dashboardsPayload(dashEdit) : null,
       });
     } catch (e) { /* the shell toasted it */ }
     finally { setBusy(false); }
@@ -847,15 +925,42 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
         {pools.length === 0 ? <p className="hint">{t.ov_gathering}</p> : (
           <table className="dtable pool-table">
             <thead>
-              <tr><th>{t.cfg_pool}</th><th>{t.node_count}</th><th>{t.node_mem}</th><th>{t.disk}</th><th>{t.cpu_label}</th><th>{t.cfg_cpu_limit}</th></tr>
+              <tr><th>{t.cfg_pool}</th><th>{t.node_count}</th><th>{t.node_mem}</th><th>{t.disk}</th><th>{t.cpu_label}</th><th>{t.cfg_cpu_limit}</th><th></th></tr>
             </thead>
             <tbody>
               {pools.map(p => (
                 <tr key={p.name} data-testid={`pool-row-${p.name}`}>
                   <td>{poolLabel(p.name)}</td>
-                  <td className="mono">{p.replicas ?? "—"}</td>
-                  <td className="mono">{p.memory ? fmtQty(p.memory, lang) : "—"}</td>
-                  <td className="mono">{p.disk ? fmtQty(p.disk, lang) : "—"}</td>
+                  {p.dedicated ? DED_FIELDS.map(f => (
+                    <td key={f}>
+                      <input className={`input mono${dedErrs[`${p.name}.${f}`] ? " invalid" : ""}`}
+                        inputMode={f === "nodes" ? "numeric" : undefined} aria-label={`${poolLabel(p.name)} ${f}`}
+                        data-testid={`cfg-pool-${p.name}-${f}`} disabled={!!locked} value={p.edit[f]}
+                        onChange={e => setDed({ ...ded, [p.name]: { ...p.edit, [f]: e.target.value } })} />
+                    </td>
+                  )) : p.name === "dashboards" ? (
+                    <>
+                      <td>
+                        <input className={`input mono${dashErrs["dashboards.replicas"] ? " invalid" : ""}`} inputMode="numeric"
+                          aria-label={`Dashboards ${t.dashboards_replicas}`} data-testid="cfg-dashboards-replicas" disabled={!!locked}
+                          value={dashEdit.replicas ?? String(dashReplicasRead)}
+                          onChange={e => setDashEdit({ ...dashEdit, replicas: e.target.value })} />
+                      </td>
+                      <td>
+                        <input className={`input mono${dashErrs["dashboards.memory"] ? " invalid" : ""}`}
+                          aria-label={`Dashboards ${t.node_mem}`} data-testid="cfg-dashboards-memory" disabled={!!locked}
+                          value={dashEdit.memory ?? (d.dashboards_memory || "")}
+                          onChange={e => setDashEdit({ ...dashEdit, memory: e.target.value })} />
+                      </td>
+                      <td className="mono">—</td>
+                    </>
+                  ) : (
+                    <>
+                      <td className="mono">{p.replicas ?? "—"}</td>
+                      <td className="mono">{p.memory ? fmtQty(p.memory, lang) : "—"}</td>
+                      <td className="mono">{p.disk ? fmtQty(p.disk, lang) : "—"}</td>
+                    </>
+                  )}
                   <td>
                     <input className={`input mono${cpuErrs[p.name] || (fit && fit.pool === p.name) ? " invalid" : ""}`} inputMode="decimal"
                       aria-label={`${t.cpu_label} ${poolLabel(p.name)}`} data-testid={`pool-cpu-${p.name}`}
@@ -865,14 +970,27 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
                   <td className="mono" data-testid={`pool-cpu-limit-${p.name}`}>
                     {sameCpu(cpuInEffect(p), p.cpu) ? p.cpu_limit : cpuLimit(cpuInEffect(p))}
                   </td>
+                  <td>
+                    {p.dedicated && (
+                      <Btn variant="ghost" size="sm" data-testid={`cfg-pool-remove-${p.name}`} disabled={!!locked}
+                        onClick={() => setDed({ ...ded, [p.name]: p.was ? null : undefined })}>{t.tier_remove}</Btn>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
-        {Object.entries(cpuErrs).map(([k, e]) => (
-          <div key={k} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}>{e.text}</div>
+        {!locked && DEDICATED.filter(k => !pools.some(p => p.name === k)).map(k => (
+          <button key={k} type="button" className="btn-link" data-testid={`cfg-pool-add-${k}`}
+            onClick={() => setDed({ ...ded, [k]: openDedicated(defaults, k) })}>
+            <Icon name="plus" size={13} /> {fmt(t.cfg_add_pool, poolLabel(k))}
+          </button>
         ))}
+        {formErrs.map((e, i) => (
+          <div key={i} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}>{e}</div>
+        ))}
+        {mastersHint && <p className="hint" data-testid="cfg-masters-hint">{t.cfg_masters_hint}</p>}
         {fitErr && (
           <div className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }} data-testid="fit-err">{fitErr}</div>
         )}
