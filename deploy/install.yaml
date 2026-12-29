@@ -137,8 +137,10 @@ rules:
   # Capacity panel (cluster-capacity): live node CPU/mem from metrics-server,
   # host root-fs disk via the kubelet Summary API (nodes/proxy), and the
   # Longhorn persistent pool. All read-only — degrades to "n/d" if absent.
+  # `pods`: what a deployment's Dashboards pods use, on its Overview (ADR-077
+  # amendment 4) — unknown, not an error, without it.
   - apiGroups: ["metrics.k8s.io"]
-    resources: ["nodes"]
+    resources: ["nodes", "pods"]
     verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["nodes/proxy"]

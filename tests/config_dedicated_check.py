@@ -10,6 +10,9 @@ to settle, then drives its Configuration tab:
   cfg_add_ml                  "add" machine learning with its defaults and a
                               CPU typed (2), save: the deployment has an `ml`
                               pool, 1 x 4Gi at CPU 2
+  ov_ml_and_dashboards_listed the Overview's node table lists the ML node and
+                              the Dashboards pod beside the hot nodes, each
+                              with its pool
   cfg_resize_ml_memory        ML memory 6Gi, save: ML runs 6Gi with the CPU
                               that follows it (3), and no hot pod restarted
   cfg_ml_disk_never_shrinks   ML disk 10Gi (from 20Gi): an error, Save disabled
@@ -145,6 +148,16 @@ def main(page, session, name):
     if not ml or (ml["replicas"], ml["memory"], ml["cpu"]) != (1, "4Gi", "2"):
         return fail("cfg_add_ml", f"ml pool {ml}")
     ok("cfg_add_ml")
+
+    page.goto(f"{base}/deployments/{name}/overview", wait_until="domcontentloaded")
+    tid(page, "node-table").wait_for(timeout=60000)
+    page.wait_for_timeout(6000)  # one 5 s refresh after the pool joined
+    pools = page.locator('[data-testid="node-table"] tbody tr').evaluate_all(
+        "rs => rs.map(r => r.getAttribute('data-pool'))")
+    if not {"nodes", "ml", "dashboards"} <= set(pools):
+        fail("ov_ml_and_dashboards_listed", f"node table pools {pools!r}")
+    else:
+        ok("ov_ml_and_dashboards_listed")
 
     before = hot_uids(name)
     open_config(page, name)

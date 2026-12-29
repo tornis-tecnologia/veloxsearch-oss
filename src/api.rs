@@ -555,11 +555,35 @@ pub struct NodeStat {
     #[serde(default)]
     pub pvc_capacity_bytes: u64,
     pub docs: u64,
+    /// The pool the node belongs to (`topology::pool_of_pod`: `nodes`, `warm`,
+    /// `cold`, `masters`, `ml`, `coord`), "" when its name is not one of this
+    /// deployment's pods. The Overview labels the row with it (ADR-077).
+    #[serde(default)]
+    pub pool: String,
+}
+
+/// One Dashboards pod for the Overview's node table (ADR-077 amendment 4):
+/// not an OpenSearch node, so `_nodes/stats` never lists it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DashboardsPodStat {
+    pub name: String,
+    pub ready: bool,
+    pub phase: String,
+    /// What it uses now (`metrics.k8s.io`, summed over its containers);
+    /// `None` when metrics are off or the pod has no sample yet.
+    pub cpu_used_millis: Option<u64>,
+    pub mem_used_bytes: Option<u64>,
+    /// Its limits, summed over its containers; 0 = none set.
+    pub cpu_limit_millis: u64,
+    pub mem_limit_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterMetrics {
     pub nodes: Vec<NodeStat>,
+    /// The deployment's Dashboards pods, listed beside its nodes.
+    #[serde(default)]
+    pub dashboards: Vec<DashboardsPodStat>,
     pub total_docs: u64,
     pub store_size_bytes: u64,
     /// Actual OpenSearch data footprint — the sum of per-node
