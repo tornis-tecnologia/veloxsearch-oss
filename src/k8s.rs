@@ -1084,11 +1084,12 @@ pub async fn create_cluster(
         .transpose()
         .context("reading the deployment's node pools")?
         .flatten();
-    // A save naming the CPU of a pool this deployment does not have is
-    // refused here, before anything is written (ADR-077 amendment 3). A
-    // create learns its pools only below; its rollback covers that refusal.
+    // A save naming the CPU of a pool this deployment neither has nor adds,
+    // or removing one it lacks, is refused here, before anything is written
+    // (ADR-077 amendments 3 and 4). A create learns its pools only below;
+    // its rollback covers that refusal.
     if let Some(t) = &existing_topology {
-        t.clone().with_cpu(&ov.cpu)?;
+        save_pool_check(t, &ov.dedicated, &ov.cpu)?;
     }
     // Storage-ready gate (#14, ADR-031/043, flexible per ADR-061): the node
     // pool below claims a PVC, so never provision without usable storage. On
@@ -1182,20 +1183,21 @@ pub async fn create_cluster(
     // ADR-077 amendment 4: the replicas the person asks for are recorded on
     // the CR (`LABEL_DASHBOARDS_REPLICAS`); the release starts that many,
     // and a save with no hold on writes it.
-    let dashboards_desired = ov.dashboards_replicas.unwrap_or_else(|| {
-        dashboards_desired_of(
+    let dashboards_recorded = ov.dashboards_replicas.or_else(|| {
+        dashboards_recorded_of(
             existing
                 .as_ref()
                 .and_then(|o| o.metadata.annotations.as_ref()),
         )
     });
+    let dashboards_desired = dashboards_recorded.unwrap_or(1);
     let (dashboards_hold, dashboards_replicas) = match existing.as_ref() {
         None => (Some(DASHBOARDS_HOLD_FIRST_BOOT.to_string()), 0),
         Some(o) => {
             let hold = dashboards_hold_of(o.metadata.annotations.as_ref());
             let stored = dashboards_replicas_of(&o.data);
             let replicas =
-                dashboards_replicas_for_apply(stored, hold.is_some(), dashboards_desired);
+                dashboards_replicas_for_apply(stored, hold.is_some(), dashboards_recorded);
             (hold, replicas)
         }
     };
@@ -1322,15 +1324,32 @@ pub async fn create_cluster(
         // A new deployment's Dashboards is held at 0 until first boot and
         // then started: its desired pods are counted now. A CR without a
         // Dashboards CPU or memory runs with the carried one: unchanged.
+        // The replicas counted are the ones that run (or will, once a hold
+        // is released): a CR nobody sized keeps the replicas it stores.
+        let runs = |held: bool, stored: i64, desired: u32| {
+            if held {
+                desired
+            } else {
+                u32::try_from(stored.max(0)).unwrap_or(u32::MAX)
+            }
+        };
         let dash_now = DashboardsRes {
             cpu: dash_cpu.clone(),
             memory: dash_mem.clone(),
-            replicas: dashboards_desired,
+            replicas: runs(
+                dashboards_hold.is_some(),
+                dashboards_replicas,
+                dashboards_desired,
+            ),
         };
         let dash_before = existing.as_ref().map(|o| DashboardsRes {
             cpu: dashboards_cpu_of(&o.data).map_or_else(|| dash_cpu.clone(), |c| c.0),
             memory: dashboards_memory_of(&o.data).map_or_else(|| dash_mem.clone(), |m| m.0),
-            replicas: dashboards_desired_of(o.metadata.annotations.as_ref()),
+            replicas: runs(
+                dashboards_hold_of(o.metadata.annotations.as_ref()).is_some(),
+                dashboards_replicas_of(&o.data),
+                dashboards_desired_of(o.metadata.annotations.as_ref()),
+            ),
         });
         pods.extend(dashboards_demand(&dash_now, dash_before.as_ref()));
         if !pods.is_empty() {
@@ -5582,6 +5601,26 @@ fn topology_for_apply(
     topology.with_cpu(cpu)
 }
 
+/// A save's early refusal, before anything is written: the dedicated pools
+/// it edits are applied first, then the CPU it names — so a CPU named for a
+/// pool the same save adds is that pool's (the Config tab sends one when it
+/// is typed), and one for a pool neither held nor added is a 400
+/// ([`crate::topology::PoolEditError`]). Zones do not matter to the check.
+fn save_pool_check(
+    existing: &crate::topology::Topology,
+    dedicated: &BTreeMap<crate::topology::PoolKind, Option<crate::topology::TierSize>>,
+    cpu: &crate::tiers::CpuMap,
+) -> Result<()> {
+    let mut t = existing.clone();
+    for (kind, size) in dedicated {
+        t = match size {
+            Some(size) => t.with_dedicated(*kind, size, 1, "")?,
+            None => t.without(*kind)?,
+        };
+    }
+    t.with_cpu(cpu).map(|_| ())
+}
+
 /// Whether a save grows a dedicated pool's disk — the only case that needs
 /// the StorageClass asked whether volumes expand.
 fn dedicated_disk_grows(
@@ -5681,24 +5720,30 @@ fn dashboards_memory_for_apply(
 /// while a hold is on, and the hold's release must know what to start.
 const LABEL_DASHBOARDS_REPLICAS: &str = "veloxsearch.ai/dashboards-replicas";
 
-/// The desired Dashboards replicas a CR records; absent, unparseable or 0
-/// reads as 1 — what every deployment before the annotation runs.
-fn dashboards_desired_of(annotations: Option<&std::collections::BTreeMap<String, String>>) -> u32 {
+/// The Dashboards replicas the CR records having been asked for
+/// (`LABEL_DASHBOARDS_REPLICAS`); absent, unparseable or 0 = nobody asked.
+fn dashboards_recorded_of(annotations: Option<&BTreeMap<String, String>>) -> Option<u32> {
     annotations
         .and_then(|a| a.get(LABEL_DASHBOARDS_REPLICAS))
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(1)
+}
+
+/// The desired Dashboards replicas a CR records; absent, unparseable or 0
+/// reads as 1 — what every deployment before the annotation runs.
+fn dashboards_desired_of(annotations: Option<&BTreeMap<String, String>>) -> u32 {
+    dashboards_recorded_of(annotations).unwrap_or(1)
 }
 
 /// `spec.dashboards.replicas` for an apply: while a hold is on the stored
 /// value stays (0 — the release starts Dashboards, a save never does), else
-/// the desired count.
-fn dashboards_replicas_for_apply(stored: i64, held: bool, desired: u32) -> i64 {
-    if held {
-        stored
-    } else {
-        i64::from(desired)
+/// the desired count — when someone asked for one (the request or the
+/// annotation). A CR nobody sized keeps what it runs: a legacy Dashboards
+/// scaled by hand is not reset to 1 by an unrelated save.
+fn dashboards_replicas_for_apply(stored: i64, held: bool, desired: Option<u32>) -> i64 {
+    match desired {
+        Some(desired) if !held => i64::from(desired),
+        _ => stored,
     }
 }
 
@@ -5722,24 +5767,24 @@ struct DashboardsRes {
 }
 
 /// Dashboards' pods for the fit (ADR-077 amendments 3 and 4): every desired
-/// replica on a create (`before` = `None`), and again when its CPU, memory or
-/// replica count changes — its Deployment surges a new pod before the old
-/// one goes, so nothing is given back; none when nothing changes.
+/// replica on a create (`before` = `None`), and again when its CPU or memory
+/// changes — its Deployment surges a new pod before the old one goes, so
+/// nothing is given back. A replica change at the same size rolls nothing:
+/// more replicas start only the added ones, fewer start none.
 fn dashboards_demand(
     now: &DashboardsRes,
     before: Option<&DashboardsRes>,
 ) -> Vec<crate::capacity::PodDemand> {
     let millis = |q: &str| crate::tiers::parse_cpu_millis(q).unwrap_or(0);
     let bytes = crate::capacity::parse_qty_bytes;
-    let same = |b: &DashboardsRes| {
-        millis(&b.cpu) == millis(&now.cpu)
-            && bytes(&b.memory) == bytes(&now.memory)
-            && b.replicas == now.replicas
+    let same_size = |b: &DashboardsRes| {
+        millis(&b.cpu) == millis(&now.cpu) && bytes(&b.memory) == bytes(&now.memory)
     };
-    if before.is_some_and(same) {
-        return Vec::new();
-    }
-    (0..now.replicas)
+    let starts = match before {
+        Some(b) if same_size(b) => now.replicas.saturating_sub(b.replicas),
+        _ => now.replicas,
+    };
+    (0..starts)
         .map(|_| crate::capacity::PodDemand {
             pool: "dashboards".into(),
             cpu_millis: millis(&now.cpu),
@@ -5876,7 +5921,8 @@ enum HoldStep {
     Release,
     /// A Dashboards replica is already Ready — the hold was lost and the
     /// first boot happened anyway. Scaling a serving Dashboards to zero
-    /// would be an outage that protects nothing, so only the annotation goes.
+    /// would be an outage that protects nothing, so the annotation goes —
+    /// and replicas below the desired count are raised to it, never lowered.
     /// Only when the CR already asks for replicas: one still at 0 is a
     /// [`HoldStep::Release`], or the operator scales the serving replica
     /// away and nothing is left to bring it back (#160).
@@ -5913,11 +5959,19 @@ fn hold_step_patch(
     step: HoldStep,
     resource_version: &str,
     desired: u32,
+    stored: i64,
 ) -> Option<serde_json::Value> {
     let mut patch = match step {
         HoldStep::Nothing => return None,
         HoldStep::Enforce => serde_json::json!({ "spec": { "dashboards": { "replicas": 0 } } }),
         HoldStep::Release => dashboards_hold_patch(None, desired),
+        // ADR-077 amendment 4: a create that asked for more replicas than
+        // the operator stored (#160) is brought up to them — scaling a
+        // serving Dashboards UP loses nothing; it is never scaled down here.
+        HoldStep::ClearStale if stored < i64::from(desired) => serde_json::json!({
+            "metadata": { "annotations": { LABEL_DASHBOARDS_HOLD: null } },
+            "spec": { "dashboards": { "replicas": desired } }
+        }),
         HoldStep::ClearStale => serde_json::json!({
             "metadata": { "annotations": { LABEL_DASHBOARDS_HOLD: null } }
         }),
@@ -5961,7 +6015,7 @@ async fn apply_hold_step(
     );
     let rv = obj.metadata.resource_version.clone().unwrap_or_default();
     let desired = dashboards_desired_of(obj.metadata.annotations.as_ref());
-    let Some(patch) = hold_step_patch(step, &rv, desired) else {
+    let Some(patch) = hold_step_patch(step, &rv, desired, dashboards_replicas_of(&obj.data)) else {
         return HoldStep::Nothing;
     };
     match cluster_api_in(client, namespace)
@@ -9084,7 +9138,7 @@ mod tests {
                 HoldStep::Release
             );
         }
-        let p = hold_step_patch(HoldStep::ClearStale, "42", 1).unwrap();
+        let p = hold_step_patch(HoldStep::ClearStale, "42", 1, 1).unwrap();
         assert!(
             p.get("spec").is_none(),
             "ClearStale must not touch replicas"
@@ -9113,18 +9167,18 @@ mod tests {
 
     #[test]
     fn every_hold_write_is_pinned_to_the_version_it_was_decided_on() {
-        assert_eq!(hold_step_patch(HoldStep::Nothing, "7", 1), None);
+        assert_eq!(hold_step_patch(HoldStep::Nothing, "7", 1, 1), None);
         for step in [HoldStep::Enforce, HoldStep::Release, HoldStep::ClearStale] {
-            let p = hold_step_patch(step, "7", 1).unwrap();
+            let p = hold_step_patch(step, "7", 1, 1).unwrap();
             assert_eq!(p["metadata"]["resourceVersion"], "7", "{step:?}");
         }
-        let enforce = hold_step_patch(HoldStep::Enforce, "7", 1).unwrap();
+        let enforce = hold_step_patch(HoldStep::Enforce, "7", 1, 1).unwrap();
         assert_eq!(enforce["spec"]["dashboards"]["replicas"], 0);
         assert!(
             enforce["metadata"].get("annotations").is_none(),
             "Enforce keeps the annotation as it is"
         );
-        let release = hold_step_patch(HoldStep::Release, "7", 1).unwrap();
+        let release = hold_step_patch(HoldStep::Release, "7", 1, 0).unwrap();
         assert_eq!(release["spec"]["dashboards"]["replicas"], 1);
         assert!(release["metadata"]["annotations"][LABEL_DASHBOARDS_HOLD].is_null());
     }
@@ -11691,7 +11745,7 @@ mod tests {
         assert_eq!((d.len(), d[0].mem_bytes), (1, 2 << 30));
         assert_eq!(
             dashboards_demand(&res("250m", "1Gi", 2), Some(&was)).len(),
-            2
+            1
         );
         assert_eq!(dashboards_demand(&res("250m", "1Gi", 2), None).len(), 2);
     }
@@ -11739,7 +11793,7 @@ mod tests {
                 ["replicas"],
             0
         );
-        let p = hold_step_patch(HoldStep::Release, "7", 3).unwrap();
+        let p = hold_step_patch(HoldStep::Release, "7", 3, 0).unwrap();
         assert_eq!(p["spec"]["dashboards"]["replicas"], 3);
     }
 
@@ -11747,8 +11801,8 @@ mod tests {
     /// the desired count lives on the annotation, absent or nonsense = 1.
     #[test]
     fn a_held_save_keeps_zero_and_records_the_desired() {
-        assert_eq!(dashboards_replicas_for_apply(0, true, 2), 0);
-        assert_eq!(dashboards_replicas_for_apply(1, false, 2), 2);
+        assert_eq!(dashboards_replicas_for_apply(0, true, Some(2)), 0);
+        assert_eq!(dashboards_replicas_for_apply(1, false, Some(2)), 2);
         let ann = |v: &str| {
             std::collections::BTreeMap::from([(
                 LABEL_DASHBOARDS_REPLICAS.to_string(),
@@ -11944,6 +11998,74 @@ mod tests {
         )
         .unwrap();
         assert!(gone.pools().iter().all(|p| p.kind != PoolKind::Ml));
+    }
+
+    /// The save's early refusal sees the pools the same request adds: a CPU
+    /// named for a pool added in this save is its CPU, not a refusal; one
+    /// named for a pool neither held nor added is a 400.
+    #[test]
+    fn a_save_names_the_cpu_of_a_pool_it_adds() {
+        use crate::tiers::{CpuMap, CpuPool};
+        use crate::topology::PoolKind;
+        let t = crate::topology::Topology::untiered(3, "30Gi", "4Gi", "1", "2");
+        let cpu: CpuMap = [(
+            CpuPool::Pool(PoolKind::Ml),
+            ("2".to_string(), "4".to_string()),
+        )]
+        .into();
+        let adds = BTreeMap::from([(PoolKind::Ml, Some(ml_size(1, "20Gi")))]);
+        assert!(save_pool_check(&t, &adds, &cpu).is_ok());
+        let e = save_pool_check(&t, &BTreeMap::new(), &cpu).unwrap_err();
+        assert!(e.downcast_ref::<crate::topology::PoolEditError>().is_some());
+        // removing a pool the deployment lacks is refused early as well
+        let e = save_pool_check(
+            &t,
+            &BTreeMap::from([(PoolKind::Coord, None)]),
+            &CpuMap::new(),
+        )
+        .unwrap_err();
+        assert!(e.downcast_ref::<crate::topology::PoolEditError>().is_some());
+    }
+
+    /// A save that sizes nothing of Dashboards keeps the replicas the CR
+    /// runs — a legacy CR scaled by hand is not reset to 1 by a memory edit.
+    #[test]
+    fn a_save_nobody_sized_keeps_the_stored_replicas() {
+        assert_eq!(dashboards_replicas_for_apply(0, false, None), 0);
+        assert_eq!(dashboards_replicas_for_apply(2, false, None), 2);
+        assert_eq!(dashboards_replicas_for_apply(1, false, Some(3)), 3);
+        assert_eq!(dashboards_replicas_for_apply(0, true, Some(3)), 0);
+        let ann = BTreeMap::from([(LABEL_DASHBOARDS_REPLICAS.to_string(), "2".to_string())]);
+        assert_eq!(dashboards_recorded_of(Some(&ann)), Some(2));
+        assert_eq!(dashboards_recorded_of(None), None);
+    }
+
+    /// #160 race on a create that asked for 2: a replica went Ready under
+    /// the hold while the operator stored 1. Clearing the stale hold brings
+    /// Dashboards up to the desired count; it never scales one down.
+    #[test]
+    fn a_stale_hold_clear_brings_dashboards_up_to_the_desired() {
+        let p = hold_step_patch(HoldStep::ClearStale, "42", 2, 1).unwrap();
+        assert_eq!(p["spec"]["dashboards"]["replicas"], 2);
+        assert!(p["metadata"]["annotations"][LABEL_DASHBOARDS_HOLD].is_null());
+        let p = hold_step_patch(HoldStep::ClearStale, "42", 1, 3).unwrap();
+        assert!(
+            p.get("spec").is_none(),
+            "never scales a serving Dashboards down"
+        );
+    }
+
+    /// Fewer Dashboards replicas at the same size start nothing; more start
+    /// only the added ones.
+    #[test]
+    fn dashboards_replica_changes_demand_only_what_they_add() {
+        let res = |replicas: u32| DashboardsRes {
+            cpu: "250m".into(),
+            memory: "1Gi".into(),
+            replicas,
+        };
+        assert!(dashboards_demand(&res(1), Some(&res(2))).is_empty());
+        assert_eq!(dashboards_demand(&res(3), Some(&res(1))).len(), 2);
     }
 
     /// A dedicated pool's disk only grows, like the hot pool's (#16) — and a
