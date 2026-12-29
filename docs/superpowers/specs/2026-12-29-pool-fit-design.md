@@ -18,18 +18,17 @@ CPU is not overrun — **and apply the same logic to memory**.
 ## Decisions (the person's)
 
 - Margin kept for the OS on every server: **10%, at least 500m** of CPU.
-- Memory follows the same logic: **10%**, with a minimum (below).
+- Memory follows the same logic: **10%, at least 2Gi** (the person's
+  "2GB", in the k8s unit). The k3s server, kubelet and containerd are not
+  pods, so their memory is not in "requested".
 - Refuse what does not fit (it "guarantees" no overrun), and show the free
   room so the person can choose a value that fits.
 - Replaces the "largest allocatable" ceiling in PR C and PR D (unpushed).
 
 ## Calls made while writing this up (mine, open to correction)
 
-- **Memory minimum 1Gi**, not 512Mi: the k3s server, kubelet and containerd
-  are not pods, so their memory is not in "requested", and together they pass
-  512Mi.
 - **Room per server** = allocatable − requested by every pod on it − margin,
-  where margin = max(10% of allocatable, 500m CPU / 1Gi memory); saturating at
+  where margin = max(10% of allocatable, 500m CPU / 2Gi memory); saturating at
   0. Only servers a deployment can use count (`capacity::is_server`: Ready,
   schedulable, a Longhorn disk when Longhorn is the storage).
 - **Fit is per pod, not per cluster total.** Every pod the request would
