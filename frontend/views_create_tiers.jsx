@@ -54,7 +54,11 @@ export const TIER_DEFAULTS_FALLBACK = {
     { tier: "cold", default_ratio: 512, max_ratio: 1500, min_nodes: 2, gb_per_vcpu: 16 },
   ],
   masters: { above: 5, count: 3, memory: "2Gi", disk: "5Gi", gb_per_vcpu: 4 },
-  dashboards: { cpu: "250m", min_cpu_millis: 100 },
+  dashboards: { cpu: "250m", min_cpu_millis: 100, memory: "1Gi", min_memory: "512Mi", max_replicas: 3 },
+  dedicated: [
+    { pool: "ml", nodes: 1, memory: "4Gi", disk: "20Gi", gb_per_vcpu: 2, max_nodes: 10, min_disk: "5Gi" },
+    { pool: "coord", nodes: 2, memory: "4Gi", disk: "10Gi", gb_per_vcpu: 4, max_nodes: 10, min_disk: "5Gi" },
+  ],
 };
 
 /** The warm/cold size ladder: memory per node, GiB. */
