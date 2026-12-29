@@ -393,6 +393,43 @@ def dedicated_fit_blocks(page):
     ok("dedicated_fit_blocks")
 
 
+def cap_bars_count_dedicated(page):
+    """The memory/disk bars count what the create reserves: the dedicated
+    pools, Dashboards' memory x replicas, and masters a dedicated pool
+    brings in (ADR-077 amendment 4)."""
+    gi = 1 << 30
+    open_wizard(page)
+    next_step(page)
+    if tid(page, "wiz-cap-mem").count() == 0:
+        return fail("cap_bars_count_dedicated", "no memory bar (wiz-cap-mem)")
+    mem = lambda: int(tid(page, "wiz-cap-mem").get_attribute("data-add"))
+    disk = lambda: int(tid(page, "wiz-cap-disk").get_attribute("data-add")) if tid(page, "wiz-cap-disk").count() else None
+    m0, d0 = mem(), disk()
+    tid(page, "dedicated-add-ml").click()
+    page.wait_for_timeout(200)
+    if mem() - m0 != 4 * gi:
+        return fail("cap_bars_count_dedicated", f"ML adds {(mem() - m0) / gi} GiB of memory, not 4")
+    if d0 is not None and disk() - d0 != 20 * gi:
+        return fail("cap_bars_count_dedicated", f"ML adds {(disk() - d0) / gi} GiB of disk, not 20")
+    tid(page, "dashboards-replicas").fill("2")
+    page.wait_for_timeout(200)
+    if mem() - m0 != 5 * gi:
+        return fail("cap_bars_count_dedicated", f"a 2nd 1Gi Dashboards: {(mem() - m0) / gi} GiB, not 5")
+    # a fresh form: 3 hot + 2 coordinating = 5 (no masters), + 1 = 6 > 5
+    open_wizard(page)
+    next_step(page)
+    tid(page, "dedicated-add-coord").click()
+    tid(page, "dedicated-coord-nodes").fill("2")
+    page.wait_for_timeout(200)
+    two = mem()
+    tid(page, "dedicated-coord-nodes").fill("3")
+    page.wait_for_timeout(200)
+    # one more 4Gi coordinating node AND the masters it brings in
+    if mem() - two <= 4 * gi:
+        return fail("cap_bars_count_dedicated", "masters a dedicated pool brings in are not counted")
+    ok("cap_bars_count_dedicated")
+
+
 def cpu_masters_dropped(page):
     open_wizard(page)
     next_step(page)
@@ -613,6 +650,7 @@ with sync_playwright() as p:
         lambda: dashboards_sizing_payload(page),
         lambda: dedicated_field_errors(page),
         lambda: dedicated_fit_blocks(page),
+        lambda: cap_bars_count_dedicated(page),
     ):
         try:
             check()

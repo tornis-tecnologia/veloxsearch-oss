@@ -19,7 +19,10 @@ are called out explicitly.
   gains `dedicated` and Dashboards' `memory`, `min_memory`, `max_replicas`;
   the deployment list carries `dashboards_memory` and `dashboards_replicas`.
   New deployments' Dashboards reserve 1Gi (was 512Mi, with the same 1Gi
-  limit); existing ones keep theirs until edited.
+  limit); existing ones keep theirs until edited. The wizard's memory and
+  disk bars count the dedicated pools, the masters they bring in and
+  Dashboards' memory × replicas; the Capacity screen's "how many more fit"
+  estimate counts a Dashboards pod per deployment.
 
 - **CPU per pool on a live deployment** (ADR-077 amendment 3). The Config tab
   lists every pool and Dashboards with its nodes, memory, disk and CPU; the

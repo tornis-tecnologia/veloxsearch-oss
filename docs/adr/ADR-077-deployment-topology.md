@@ -339,4 +339,7 @@ Dashboards' memory was a literal (512Mi request / 1Gi limit). Decisions:
    and `dashboards_replicas`.
 6. **The wizard** adds two collapsed cards after the tier cards (machine
    learning, coordinating) and memory / replicas on the Dashboards line; the
-   masters line, the fit and the field checks include them.
+   masters line, the fit, the field checks and the memory / disk bars include
+   them (Dashboards counted as memory × replicas). The Capacity screen's
+   "how many more fit" estimate counts a Dashboards pod (250m / 1Gi) per
+   deployment beside its 3 nodes.

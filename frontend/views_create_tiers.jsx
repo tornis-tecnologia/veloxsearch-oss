@@ -308,19 +308,26 @@ export function lifecycleWalk(days) {
 
 /** What the cards reserve, for the capacity preview: every pool, every zone
  *  (the dedicated masters are 3 in all, whatever the zones). */
-export function tierTotals(tiers, hot, defaults, zones = 1) {
+export function tierTotals(tiers, hot, defaults, zones = 1, dedicated = {}, dashboards = {}) {
   let mem = 0, disk = 0;
-  const add = (row) => {
-    const n = (int(row.nodes) || 0) * zones;
-    mem += qtyBytes(row.memory) * n;
-    disk += qtyBytes(row.disk) * n;
+  const add = (row, perZone = true) => {
+    const n = (int(row.nodes) || 0) * (perZone ? zones : 1);
+    mem += (qtyBytes(row.memory) || 0) * n;
+    disk += (qtyBytes(row.disk) || 0) * n;
   };
   add(hot);
   COLD_TIERS.forEach(t => tiers[t] && add(tiers[t]));
-  if (hasMasters(tiers, hot, defaults, zones)) {
+  // ADR-077 amendment 4: the dedicated pools (their count is the total, not
+  // per zone), the masters they may bring in, and Dashboards' memory times
+  // its replicas (no disk) — what the create reserves, as the fit counts it.
+  DEDICATED.forEach(k => dedicated && dedicated[k] && add(dedicated[k], false));
+  if (hasMasters(tiers, hot, defaults, zones, dedicated)) {
     mem += qtyBytes(defaults.masters.memory) * defaults.masters.count;
     disk += qtyBytes(defaults.masters.disk) * defaults.masters.count;
   }
+  const dash = { ...TIER_DEFAULTS_FALLBACK.dashboards, ...(defaults.dashboards || {}) };
+  const dashMem = qtyBytes(String(dashboards.memory || "").trim() || dash.memory) || 0;
+  mem += dashMem * (int(dashboards.replicas) || 1);
   return { mem, disk };
 }
 
