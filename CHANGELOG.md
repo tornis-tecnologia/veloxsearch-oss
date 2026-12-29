@@ -28,6 +28,10 @@ are called out explicitly.
   it removes); a save that takes the deployment
   above 5 nodes without dedicated masters says they are recommended (adding
   them to a running deployment comes with #294).
+  The Overview's node table names each node's pool and lists the Dashboards
+  pods beside the nodes (CPU and memory in use over their limits, ready);
+  `node_stats` gains `pool` per node and `dashboards`, and the install
+  manifest's ClusterRole may list `metrics.k8s.io` pods.
 
 - **CPU per pool on a live deployment** (ADR-077 amendment 3). The Config tab
   lists every pool and Dashboards with its nodes, memory, disk and CPU; the
