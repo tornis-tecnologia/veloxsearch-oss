@@ -946,6 +946,11 @@ pub struct CreateOverrides {
     /// amendment 3), already checked by `tiers::parse_cpu`. Create and save
     /// alike; a pool not named keeps its suggested (create) or read (save) CPU.
     pub cpu: crate::tiers::CpuMap,
+    /// What the servers have free (ADR-077 amendment 3, the fit): `Some` for
+    /// an admin whose listing worked, and then the pods this apply would
+    /// start must fit in it; `None` = no fit check (a tenant, or a failed
+    /// listing).
+    pub rooms: Option<Vec<crate::api::ServerRoom>>,
 }
 
 /// The zones an apply renders for: a new deployment's request, or what an
@@ -1244,6 +1249,7 @@ pub async fn create_cluster(
     labels.insert(LABEL_SIZE.to_string(), size.to_string());
     labels.insert(LABEL_PURPOSE.to_string(), purpose.to_string());
 
+    let before = existing_topology.clone();
     let topology = topology_for_apply(
         existing_topology,
         new_tiers.as_ref().map(|(set, _)| set),
@@ -1257,6 +1263,39 @@ pub async fn create_cluster(
     )?;
     let (dash_cpu, dash_cpu_limit) =
         dashboards_cpu_for_apply(existing.as_ref().map(|o| &o.data), &ov.cpu);
+    // The fit (ADR-077 amendment 3): the pods this apply starts must fit
+    // what the servers have free, less the system's margin — refused here,
+    // before the CR moves, rather than left Pending mid-roll. An admin's
+    // only (`ov.rooms`); a save gives back what the pools it rolls hold.
+    if let Some(rooms) = &ov.rooms {
+        let (mut pods, back) = topology.demand(before.as_ref());
+        let dash_before = existing
+            .as_ref()
+            .map(|o| dashboards_cpu_of(&o.data).map_or_else(|| dash_cpu.clone(), |c| c.0));
+        pods.extend(dashboards_demand(
+            &dash_cpu,
+            dash_before.as_deref(),
+            // A new deployment's Dashboards is held at 0 until first boot
+            // and then started: its pod is counted now.
+            if existing.is_none() {
+                1
+            } else {
+                u32::try_from(dashboards_replicas).unwrap_or(1)
+            },
+        ));
+        let given = if back.is_empty() {
+            Ok(BTreeMap::new())
+        } else {
+            own_requests(&client, dep, &back).await
+        };
+        match given {
+            Ok(given) if !pods.is_empty() => {
+                crate::capacity::fit(&crate::capacity::with_give_back(rooms, &given), &pods)?
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("fit skipped: could not list {name}'s pods: {e:#}"),
+        }
+    }
     let mut spec = cluster_spec(
         name,
         general,
@@ -5477,6 +5516,59 @@ fn dashboards_cpu_of(data: &serde_json::Value) -> Option<(String, String)> {
             .map(String::from)
     };
     Some((at("requests")?, at("limits")?))
+}
+
+/// Dashboards' memory request, as [`dashboards_spec`] renders it.
+const DASHBOARDS_MEM_REQUEST: &str = "512Mi";
+
+/// Dashboards' pods for the fit (ADR-077 amendment 3): all of them on a
+/// create (`before` = `None`), and again when its CPU request changes — its
+/// Deployment surges a new pod before the old one goes, so nothing is given
+/// back; none when the CPU stays.
+fn dashboards_demand(
+    cpu: &str,
+    before: Option<&str>,
+    replicas: u32,
+) -> Vec<crate::capacity::PodDemand> {
+    let millis = |q: &str| crate::tiers::parse_cpu_millis(q).unwrap_or(0);
+    if before.is_some_and(|b| millis(b) == millis(cpu)) {
+        return Vec::new();
+    }
+    (0..replicas)
+        .map(|_| crate::capacity::PodDemand {
+            pool: "dashboards".into(),
+            cpu_millis: millis(cpu),
+            mem_bytes: crate::capacity::parse_qty_bytes(DASHBOARDS_MEM_REQUEST),
+        })
+        .collect()
+}
+
+/// What the running pods of `kinds` request, by the server they run on: a
+/// save's give-back to the fit ([`crate::capacity::with_give_back`]).
+async fn own_requests(
+    client: &Client,
+    dep: &Deployment,
+    kinds: &[crate::topology::PoolKind],
+) -> Result<BTreeMap<String, (u64, u64)>> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), dep.namespace());
+    let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for pod in pods.list(&ListParams::default()).await? {
+        let name = pod.metadata.name.clone().unwrap_or_default();
+        let Some(kind) = crate::topology::pool_of_pod(dep.name(), &name) else {
+            continue;
+        };
+        let Some(spec) = pod.spec.as_ref().filter(|_| kinds.contains(&kind)) else {
+            continue;
+        };
+        let Some(node) = spec.node_name.clone() else {
+            continue;
+        };
+        let (cpu, mem) = crate::capacity::pod_request(spec);
+        let e = out.entry(node).or_default();
+        e.0 += cpu;
+        e.1 += mem;
+    }
+    Ok(out)
 }
 
 /// The Dashboards CPU an apply writes (ADR-077 amendment 3): the one the
@@ -11361,6 +11453,21 @@ mod tests {
             retention_from(&labels, &annotations).tiers.as_deref(),
             Some("hot=3d,warm=7d,cold=14d")
         );
+    }
+
+    /// Dashboards adds to the fit only when it starts new pods: on a create,
+    /// or when its CPU changes (its Deployment surges a new pod before the
+    /// old one goes, so nothing is given back).
+    #[test]
+    fn dashboards_demands_only_when_its_cpu_changes() {
+        let d = dashboards_demand("300m", Some("250m"), 1);
+        assert_eq!(d.len(), 1);
+        assert_eq!(
+            (d[0].pool.as_str(), d[0].cpu_millis, d[0].mem_bytes),
+            ("dashboards", 300, 512 << 20)
+        );
+        assert!(dashboards_demand("250m", Some("250m"), 1).is_empty());
+        assert_eq!(dashboards_demand("250m", None, 2).len(), 2);
     }
 
     #[test]

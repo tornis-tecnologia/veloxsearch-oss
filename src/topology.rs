@@ -678,6 +678,40 @@ impl Topology {
             .expect("a Topology always has its hot pool")
     }
 
+    /// The pods this topology starts, for the fit (ADR-077 amendment 3): one
+    /// per replica, at its CPU request and memory. Against `before` (a save)
+    /// only the pools whose CPU, memory or replica count changed, and those
+    /// the operator rolls give their current pods back (the second list): a
+    /// pool that did not change starts nothing.
+    pub fn demand(
+        &self,
+        before: Option<&Topology>,
+    ) -> (Vec<crate::capacity::PodDemand>, Vec<PoolKind>) {
+        let res = |p: &Pool| {
+            (
+                p.replicas,
+                tiers::parse_cpu_millis(&p.cpu_request).unwrap_or(0),
+                crate::capacity::parse_qty_bytes(&p.memory),
+            )
+        };
+        let (mut pods, mut back) = (Vec::new(), Vec::new());
+        for p in &self.pools {
+            if let Some(was) = before.and_then(|b| b.pools.iter().find(|q| q.kind == p.kind)) {
+                if res(was) == res(p) {
+                    continue;
+                }
+                back.push(p.kind);
+            }
+            let (replicas, cpu_millis, mem_bytes) = res(p);
+            pods.extend((0..replicas).map(|_| crate::capacity::PodDemand {
+                pool: p.kind.component().to_string(),
+                cpu_millis,
+                mem_bytes,
+            }));
+        }
+        (pods, back)
+    }
+
     pub fn pools(&self) -> &[Pool] {
         &self.pools
     }
@@ -1267,6 +1301,55 @@ mod tests {
             .iter()
             .map(|(p, r, l)| (*p, (r.to_string(), l.to_string())))
             .collect()
+    }
+
+    fn six_nodes() -> Topology {
+        Topology::tiered(&TierSet {
+            hot: size(3),
+            warm: Some(size(3)),
+            cold: None,
+        })
+    }
+
+    #[test]
+    fn a_new_topology_demands_every_pod() {
+        let t = six_nodes();
+        let (pods, back) = t.demand(None);
+        assert!(back.is_empty());
+        let count = |pool: &str| pods.iter().filter(|p| p.pool == pool).count();
+        assert_eq!((count("nodes"), count("warm"), count("masters")), (3, 3, 3));
+        let hot = t.pools().iter().find(|p| p.kind == PoolKind::Hot).unwrap();
+        let first = pods.iter().find(|p| p.pool == "nodes").unwrap();
+        assert_eq!(
+            (first.cpu_millis, first.mem_bytes),
+            (tiers::parse_cpu_millis(&hot.cpu_request).unwrap(), 2 << 30)
+        );
+    }
+
+    #[test]
+    fn a_save_with_no_resource_change_demands_nothing() {
+        let t = six_nodes();
+        let (pods, back) = t.clone().demand(Some(&t));
+        assert!(pods.is_empty() && back.is_empty(), "{pods:?} {back:?}");
+    }
+
+    #[test]
+    fn a_changed_pool_demands_all_its_pods_and_gives_back() {
+        let before = six_nodes();
+        let after = before
+            .clone()
+            .with_cpu(&cpu_map(&[(
+                tiers::CpuPool::Pool(PoolKind::Warm),
+                "1",
+                "2",
+            )]))
+            .unwrap();
+        let (pods, back) = after.demand(Some(&before));
+        assert_eq!(back, vec![PoolKind::Warm]);
+        assert_eq!(pods.len(), 3);
+        assert!(pods
+            .iter()
+            .all(|p| p.pool == "warm" && p.cpu_millis == 1000));
     }
 
     #[test]

@@ -621,6 +621,15 @@ pub struct ResUse {
     pub requested: Option<u64>,
 }
 
+/// What one server has free for a new pod: allocatable less what its pods
+/// request less the system's margin ([`crate::capacity::server_rooms`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerRoom {
+    pub name: String,
+    pub cpu_millis: u64,
+    pub mem_bytes: u64,
+}
+
 /// One K3S node's capacity & health. `host_disk`/`storage` are `None` when the
 /// kubelet Summary API / Longhorn are unavailable (panel shows "n/d").
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -677,10 +686,11 @@ pub struct ClusterCapacity {
     /// ([`crate::capacity::servers`]); the wizard offers zones only from 2.
     #[serde(default)]
     pub servers: u32,
-    /// The allocatable CPU of the biggest of those servers, millicores
-    /// ([`crate::capacity::max_server_cpu`]): the wizard's CPU ceiling.
+    /// What each of those servers has free for a new pod, after the margin
+    /// kept for the system ([`crate::capacity::server_rooms`]): what the
+    /// wizard and Config tab fit a request into (ADR-077 amendment 3).
     #[serde(default)]
-    pub max_server_cpu_millis: u64,
+    pub rooms: Vec<ServerRoom>,
 }
 
 /// Cluster conformity per ADR-014: which prerequisites are present/serving.
@@ -1363,44 +1373,42 @@ mod server {
         }
     }
 
-    /// The CPU ceiling a create or save checks against (ADR-077 amendment 3):
-    /// the largest server's CPU, but only for an admin who typed a CPU (a
-    /// tenant never costs a cluster-wide listing), and only when that listing
-    /// worked — a capacity read that failed skips the ceiling rather than
+    /// What the servers have free, for the fit of a create or save (ADR-077
+    /// amendment 3): an admin's only (a tenant never costs a cluster-wide
+    /// listing and never sees the servers, ADR-044), and only when that
+    /// listing worked — a capacity read that failed skips the fit rather than
     /// failing the request: the scheduler still refuses what cannot fit.
-    pub fn cpu_ceiling(
+    pub fn rooms_for(
         admin: bool,
-        typed: bool,
-        listed: Option<anyhow::Result<u64>>,
-    ) -> Option<u64> {
-        if !admin || !typed {
+        listed: Option<anyhow::Result<Vec<ServerRoom>>>,
+    ) -> Option<Vec<ServerRoom>> {
+        if !admin {
             return None;
         }
         match listed? {
-            Ok(max) if max > 0 => Some(max),
-            Ok(_) => None,
+            Ok(rooms) => Some(rooms),
             Err(e) => {
-                tracing::warn!("CPU ceiling skipped: could not read the servers' CPU: {e:#}");
+                tracing::warn!("fit skipped: could not read the servers' free room: {e:#}");
                 None
             }
         }
     }
 
-    /// The request's `cpu` map, checked (floors, the ceiling, unknown keys →
-    /// 400). The servers are listed only when [`cpu_ceiling`] can use them.
-    async fn cpu_of_request(
-        scope: &Scope,
-        cpu: Option<std::collections::BTreeMap<String, String>>,
-    ) -> Result<crate::tiers::CpuMap, ApiError> {
-        let cpu = cpu.unwrap_or_default();
-        let typed = cpu.values().any(|v| !v.trim().is_empty());
-        let listed = if scope.is_admin() && typed {
-            Some(crate::capacity::cluster_max_server_cpu().await)
+    /// The servers' free room for this caller, listed only for an admin.
+    async fn rooms_of_request(scope: &Scope) -> Option<Vec<ServerRoom>> {
+        let listed = if scope.is_admin() {
+            Some(crate::capacity::cluster_rooms().await)
         } else {
             None
         };
-        crate::tiers::parse_cpu(&cpu, cpu_ceiling(scope.is_admin(), typed, listed))
-            .map_err(ApiError::bad_request)
+        rooms_for(scope.is_admin(), listed)
+    }
+
+    /// The request's `cpu` map, checked (floors, unknown keys → 400).
+    fn cpu_of_request(
+        cpu: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<crate::tiers::CpuMap, ApiError> {
+        crate::tiers::parse_cpu(&cpu.unwrap_or_default()).map_err(ApiError::bad_request)
     }
 
     /// The part of [`zones_check`] that needs no cluster call: `Ok(true)` =
@@ -1588,6 +1596,7 @@ mod server {
             zones: 1,
             // Set by both handlers from the request's `cpu` map (amendment 3).
             cpu: crate::tiers::CpuMap::new(),
+            rooms: None,
         })
     }
 
@@ -2045,6 +2054,16 @@ mod server {
         }
     }
 
+    /// An apply's error as the API answers it: the fit's refusal (the pods
+    /// do not fit the servers' free room, ADR-077 amendment 3) is a 400 with
+    /// its own text; anything else is the K8s layer's 500.
+    fn apply_error(e: anyhow::Error) -> ApiError {
+        match e.downcast_ref::<crate::capacity::FitError>() {
+            Some(fit) => ApiError::bad_request(fit.to_string()),
+            None => ApiError::internal(e),
+        }
+    }
+
     /// #139: a create is whole or gone — never "error" AND "created". When
     /// `create` fails part-way (the CR is in, a route is not), `roll_back`
     /// removes what it wrote before the error is answered, so a retry cannot
@@ -2062,9 +2081,14 @@ mod server {
             return Ok(());
         };
         match roll_back().await {
-            Ok(()) => Err(ApiError::internal(format!(
-                "{e:#} — the deployment was rolled back; nothing was created"
-            ))),
+            Ok(()) => match e.downcast_ref::<crate::capacity::FitError>() {
+                Some(fit) => Err(ApiError::bad_request(format!(
+                    "{fit} — nothing was created"
+                ))),
+                None => Err(ApiError::internal(format!(
+                    "{e:#} — the deployment was rolled back; nothing was created"
+                ))),
+            },
             Err(r) => {
                 tracing::error!("rolling back a failed create: {r:#}");
                 Err(ApiError::internal(format!(
@@ -2115,7 +2139,8 @@ mod server {
             zones_check(req.zones, servers, scope.is_admin()).map_err(ApiError::bad_request)?;
         ov.zones = zones;
         // ADR-077 amendment 3: a CPU per pool, checked before anything exists.
-        ov.cpu = cpu_of_request(&scope, req.cpu.clone()).await?;
+        ov.cpu = cpu_of_request(req.cpu.clone())?;
+        ov.rooms = rooms_of_request(&scope).await;
         // ADR-077 amendment 1: data tiers, checked before anything exists. The
         // lifecycle's total is the retention, so a different retention in the
         // same request is a contradiction, not a choice.
@@ -2234,7 +2259,8 @@ mod server {
         }
         // ADR-077 amendment 3: the CPU of the pools the form changed, and
         // only those; every other pool keeps its CPU as read.
-        ov.cpu = cpu_of_request(&scope, req.cpu.clone()).await?;
+        ov.cpu = cpu_of_request(req.cpu.clone())?;
+        ov.rooms = rooms_of_request(&scope).await;
         // ADR-062: a save keeps the deployment's retention — except when it
         // changes the purpose, whose default is what the user just picked.
         let before = crate::k8s::retention_of(&dep)
@@ -2252,7 +2278,7 @@ mod server {
         refuse_unroutable_access().await?;
         crate::k8s::create_cluster(&dep, &req.size, &purpose, ov)
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(apply_error)?;
         // Re-apply the purpose profile (idempotent). A save can change purpose
         // on a live deployment: retention windows move, and switching TO search
         // must honor "no agents" by removing any that are running (data kept).
@@ -4238,16 +4264,43 @@ mod server {
             assert_eq!(zones_check(Some(1), 3, false), Ok(1));
         }
 
+        /// The servers' free room is listed for an admin only (a tenant never
+        /// costs a cluster-wide listing, ADR-044), and a listing that failed
+        /// skips the fit rather than failing the request.
         #[test]
-        fn cpu_ceiling_skipped_when_capacity_unknown() {
-            assert_eq!(
-                cpu_ceiling(true, true, Some(Err(anyhow::anyhow!("x")))),
-                None
+        fn rooms_only_for_an_admin() {
+            let r = |n: &str| crate::api::ServerRoom {
+                name: n.into(),
+                cpu_millis: 1000,
+                mem_bytes: 1,
+            };
+            assert_eq!(rooms_for(false, None), None);
+            assert_eq!(rooms_for(true, Some(Err(anyhow::anyhow!("x")))), None);
+            assert_eq!(rooms_for(true, Some(Ok(vec![r("a")]))), Some(vec![r("a")]));
+            assert_eq!(rooms_for(true, Some(Ok(vec![]))), Some(vec![]));
+        }
+
+        /// A create or save whose pods do not fit is the caller's to change:
+        /// a 400 with the fit's text, not a 500 (ADR-077 amendment 3).
+        #[test]
+        fn a_fit_refusal_is_a_400() {
+            let fit = crate::capacity::FitError {
+                pool: "warm".into(),
+                pods: 2,
+                cpu_millis: 4000,
+                mem_bytes: 1 << 30,
+                max_cpu_millis: 3000,
+                max_mem_bytes: 1 << 30,
+            };
+            let e = apply_error(anyhow::Error::new(fit).context("applying"));
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+            assert!(
+                e.message.starts_with("warm: not enough free CPU"),
+                "{}",
+                e.message
             );
-            assert_eq!(cpu_ceiling(true, true, Some(Ok(8000))), Some(8000));
-            assert_eq!(cpu_ceiling(false, true, None), None);
-            assert_eq!(cpu_ceiling(true, false, None), None);
-            assert_eq!(cpu_ceiling(true, true, Some(Ok(0))), None);
+            let other = apply_error(anyhow::anyhow!("boom"));
+            assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
         }
 
         #[test]

@@ -189,13 +189,9 @@ pub const DASHBOARDS_MIN_CPU_MILLIS: u64 = 100;
 
 /// The `(request, limit)` for a CPU request typed for `pool`: the limit is
 /// twice it (the one rule, ADR-077 amendment 3). Refused below the pool's
-/// floor, and above the largest server's allocatable CPU when that is known —
-/// such a pod never schedules, and a rolling restart would stall on it.
-pub fn cpu_override(
-    pool: CpuPool,
-    request: &str,
-    max_server_millis: Option<u64>,
-) -> Result<(String, String), String> {
+/// floor; whether it fits the servers is the fit's call
+/// ([`crate::capacity::fit`]), which sees every pod of the request at once.
+pub fn cpu_override(pool: CpuPool, request: &str) -> Result<(String, String), String> {
     let millis = parse_cpu_millis(request)
         .ok_or_else(|| format!("invalid CPU '{request}': use a quantity like 2 or 1500m"))?;
     let (floor, who) = match pool {
@@ -205,29 +201,20 @@ pub fn cpu_override(
     if millis < floor {
         return Err(format!("CPU {request} is below the {floor}m minimum {who}"));
     }
-    if let Some(max) = max_server_millis.filter(|m| millis > *m) {
-        return Err(format!(
-            "CPU {request} is more than the largest server has ({})",
-            cpu_quantity(max)
-        ));
-    }
     Ok((cpu_quantity(millis), cpu_quantity(millis * 2)))
 }
 
 /// The API's `cpu` map, checked: every key a pool or `dashboards`, every
 /// value through [`cpu_override`]. A blank value names nothing (the form
 /// leaves a field it did not change empty).
-pub fn parse_cpu(
-    req: &std::collections::BTreeMap<String, String>,
-    max_server_millis: Option<u64>,
-) -> Result<CpuMap, String> {
+pub fn parse_cpu(req: &std::collections::BTreeMap<String, String>) -> Result<CpuMap, String> {
     let mut out = CpuMap::new();
     for (k, v) in req {
         let pool = CpuPool::from_key(k).ok_or_else(|| format!("cpu: {k:?} is not a pool"))?;
         if v.trim().is_empty() {
             continue;
         }
-        let cpu = cpu_override(pool, v, max_server_millis).map_err(|e| format!("{k}: {e}"))?;
+        let cpu = cpu_override(pool, v).map_err(|e| format!("{k}: {e}"))?;
         out.insert(pool, cpu);
     }
     Ok(out)
@@ -686,30 +673,20 @@ mod tests {
     #[test]
     fn a_cpu_override_doubles_the_limit_and_keeps_the_floors() {
         let hot = CpuPool::Pool(PoolKind::Hot);
-        assert_eq!(cpu_override(hot, "1", None), Ok(("1".into(), "2".into())));
+        assert_eq!(cpu_override(hot, "1"), Ok(("1".into(), "2".into())));
         assert_eq!(
-            cpu_override(hot, "750m", None),
+            cpu_override(hot, "750m"),
             Ok(("750m".into(), "1500m".into()))
         );
-        assert!(cpu_override(hot, "400m", None)
-            .unwrap_err()
-            .contains("500m"));
+        assert!(cpu_override(hot, "400m").unwrap_err().contains("500m"));
         assert_eq!(
-            cpu_override(CpuPool::Dashboards, "100m", None),
+            cpu_override(CpuPool::Dashboards, "100m"),
             Ok(("100m".into(), "200m".into()))
         );
-        assert!(cpu_override(CpuPool::Dashboards, "50m", None)
+        assert!(cpu_override(CpuPool::Dashboards, "50m")
             .unwrap_err()
             .contains("100m"));
-        assert!(cpu_override(hot, "abc", None).is_err());
-    }
-
-    #[test]
-    fn a_cpu_above_the_largest_server_is_refused() {
-        let hot = CpuPool::Pool(PoolKind::Hot);
-        assert!(cpu_override(hot, "4", Some(4000)).is_ok());
-        let e = cpu_override(hot, "5", Some(4000)).unwrap_err();
-        assert!(e.contains("largest server"), "{e}");
+        assert!(cpu_override(hot, "abc").is_err());
     }
 
     #[test]
@@ -719,11 +696,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect()
         };
-        let got = parse_cpu(
-            &m(&[("nodes", "2"), ("dashboards", "250m"), ("warm", " ")]),
-            None,
-        )
-        .unwrap();
+        let got = parse_cpu(&m(&[("nodes", "2"), ("dashboards", "250m"), ("warm", " ")])).unwrap();
         assert_eq!(
             got.get(&CpuPool::Pool(PoolKind::Hot)),
             Some(&("2".into(), "4".into()))
@@ -733,10 +706,10 @@ mod tests {
             Some(&("250m".into(), "500m".into()))
         );
         assert_eq!(got.len(), 2, "a blank value names nothing");
-        assert!(parse_cpu(&m(&[("hot", "1")]), None)
+        assert!(parse_cpu(&m(&[("hot", "1")]))
             .unwrap_err()
             .contains("\"hot\""));
-        assert!(parse_cpu(&m(&[("masters", "100m")]), None)
+        assert!(parse_cpu(&m(&[("masters", "100m")]))
             .unwrap_err()
             .starts_with("masters: "));
     }

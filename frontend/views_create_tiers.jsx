@@ -246,7 +246,7 @@ export function tierTotals(tiers, hot, defaults, zones = 1) {
  *  node floor always holds (ADR-016); its memory, RAM:disk and CPU rules only
  *  when a tier is added — an untiered create is sized as it always was. The
  *  floors are on the total (per zone × zones), as `api::parse_tiers` checks. */
-export function tierErrors(tiers, hot, defaults, t, zones = 1, maxCpu = 0) {
+export function tierErrors(tiers, hot, defaults, t, zones = 1) {
   const err = {};
   const tiered = isTiered(tiers);
   const check = (tier, row, sizeRules) => {
@@ -260,14 +260,11 @@ export function tierErrors(tiers, hot, defaults, t, zones = 1, maxCpu = 0) {
         ? fill(t.tier_err_nodes_zone, label, r.min_nodes, perZoneDefault(r.min_nodes, zones), zones)
         : fill(t.tier_err_nodes, label, r.min_nodes);
     }
-    // The CPU field is always open (ADR-077 amendment 3): checked whenever
-    // something is typed, tiered or not. Blank, the suggestion is what the
-    // pool gets, so the ceiling holds for it too (its floor always does).
-    const cpu = normCpu(row.cpu)
-      ? cpuError(row.cpu, defaults.min_cpu_millis, maxCpu, label, t)
-      : cpuError(tier === "hot" ? hotCpuSuggestion(row, tiered, defaults)
-        : derivedCpu(row.memory, r.gb_per_vcpu, defaults.min_cpu_millis), 0, maxCpu, label, t);
-    if (cpu) err[`${tier}.${cpu.kind === "ceiling" ? "cpu_max" : "cpu"}`] = cpu.text;
+    // The CPU field is always open (ADR-077 amendment 3): a typed CPU is
+    // checked against its floor; whether it fits the servers is the fit's
+    // call (`fitPods`), which sees every pod of the deployment at once.
+    const cpu = cpuError(row.cpu, defaults.min_cpu_millis, 0, label, t);
+    if (cpu) err[`${tier}.cpu`] = cpu.text;
     if (!sizeRules) return;
     const mem = qtyBytes(row.memory);
     if (!mem || mem < GiB || mem > 62 * GiB) err[`${tier}.memory`] = fill(t.tier_err_mem, label);
@@ -318,7 +315,7 @@ export function tierLines(tiers, hot, defaults, lang, zones = 1) {
 function Err({ errors, keys }) {
   return keys.filter(k => errors[k]).map(k => (
     <div key={k} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}
-      data-testid={k.endsWith(".cpu_max") ? "cpu-err-ceiling" : undefined}>{errors[k]}</div>
+      data-testid={k.endsWith(".fit") ? "fit-err" : undefined}>{errors[k]}</div>
   ));
 }
 
@@ -397,7 +394,7 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, zone
             data-testid="tier-hot-per-zone" value={hot.nodes} onChange={e => onHot({ nodes: e.target.value })} />
         </Field>
         <CpuField id="tier-hot-cpu" testid="tier-hot-cpu" value={hot.cpu} suggestion={suggestion}
-          onChange={cpu => onHot({ cpu })} invalid={errors["hot.cpu"] || errors["hot.cpu_max"]} t={t} />
+          onChange={cpu => onHot({ cpu })} invalid={errors["hot.cpu"] || errors["hot.fit"]} t={t} />
         {tiered && <DaysField tier="hot" tiers={tiers} onChange={onTiers} errors={errors} t={t} />}
       </div>
       {!custom && fit && int(hot.nodes) * zones === 3 && (
@@ -425,7 +422,7 @@ export function HotCard({ hot, onHot, presets, fit, tiers, onTiers, tiered, zone
         </div>
       )}
       <TotalLine tier="hot" row={hot} cpu={cpuShown} zones={zones} lang={lang} t={t} />
-      <Err errors={errors} keys={["hot.nodes", "hot.memory", "hot.disk", "hot.cpu", "hot.cpu_max"]} />
+      <Err errors={errors} keys={["hot.nodes", "hot.memory", "hot.disk", "hot.cpu", "hot.fit"]} />
     </div>
   );
 }
@@ -486,7 +483,7 @@ export function TierCard({ tier, tiers, onChange, zones = 1, defaults, errors, l
             inputMode="numeric" data-testid={`tier-${tier}-per-zone`} value={nodes} onChange={e => set({ nodes: e.target.value })} />
         </Field>
         <CpuField id={`tier-${tier}-cpu`} testid={`tier-${tier}-cpu`} value={row.cpu} suggestion={derived}
-          onChange={cpu => set({ cpu })} invalid={errors[`${tier}.cpu`] || errors[`${tier}.cpu_max`]} t={t} />
+          onChange={cpu => set({ cpu })} invalid={errors[`${tier}.cpu`] || errors[`${tier}.fit`]} t={t} />
         <DaysField tier={tier} tiers={tiers} onChange={onChange} errors={errors} t={t} />
       </div>
       {row.size === CUSTOM && (
@@ -503,7 +500,7 @@ export function TierCard({ tier, tiers, onChange, zones = 1, defaults, errors, l
         </div>
       )}
       <TotalLine tier={tier} row={{ ...row, nodes }} cpu={cpuLimit(normCpu(row.cpu) || derived)} zones={zones} lang={lang} t={t} />
-      <Err errors={errors} keys={[`${tier}.nodes`, `${tier}.memory`, `${tier}.disk`, `${tier}.cpu`, `${tier}.cpu_max`]} />
+      <Err errors={errors} keys={[`${tier}.nodes`, `${tier}.memory`, `${tier}.disk`, `${tier}.cpu`, `${tier}.fit`]} />
     </div>
   );
 }
@@ -556,9 +553,9 @@ export function MastersLine({ defaults, cpu = "", onCpu = () => {}, errors = {},
       </p>
       <div className="tier-card-grid">
         <CpuField id="cpu-masters" testid="cpu-masters" value={cpu} suggestion={mastersCpuSuggestion(defaults)}
-          onChange={onCpu} invalid={errors["masters.cpu"] || errors["masters.cpu_max"]} t={t} />
+          onChange={onCpu} invalid={errors["masters.cpu"] || errors["masters.fit"]} t={t} />
       </div>
-      <Err errors={errors} keys={["masters.cpu", "masters.cpu_max"]} />
+      <Err errors={errors} keys={["masters.cpu", "masters.fit"]} />
     </div>
   );
 }
@@ -571,24 +568,109 @@ export function DashboardsLine({ defaults, cpu = "", onCpu = () => {}, errors = 
       <p className="hint">{t.dashboards_line}</p>
       <div className="tier-card-grid">
         <CpuField id="cpu-dashboards" testid="cpu-dashboards" value={cpu} suggestion={defaults.dashboards.cpu}
-          onChange={onCpu} invalid={errors["dashboards.cpu"] || errors["dashboards.cpu_max"]} t={t} />
+          onChange={onCpu} invalid={errors["dashboards.cpu"] || errors["dashboards.fit"]} t={t} />
       </div>
-      <Err errors={errors} keys={["dashboards.cpu", "dashboards.cpu_max"]} />
+      <Err errors={errors} keys={["dashboards.cpu", "dashboards.fit"]} />
     </div>
   );
 }
 
-/** The masters' and Dashboards' CPU errors, keyed like `tierErrors`. */
-export function lineCpuErrors({ masters, dashboards, showMasters, defaults, maxCpu, t }) {
+/** The masters' and Dashboards' CPU errors (floors), keyed like `tierErrors`. */
+export function lineCpuErrors({ masters, dashboards, showMasters, defaults, t }) {
   const err = {};
-  // Blank = the suggestion, which the ceiling holds for too (as `tierErrors`).
-  const put = (key, value, suggestion, min, label) => {
-    const e = normCpu(value) ? cpuError(value, min, maxCpu, label, t) : cpuError(suggestion, 0, maxCpu, label, t);
-    if (e) err[`${key}.${e.kind === "ceiling" ? "cpu_max" : "cpu"}`] = e.text;
+  const put = (key, value, min, label) => {
+    const e = cpuError(value, min, 0, label, t);
+    if (e) err[`${key}.cpu`] = e.text;
   };
-  if (showMasters) put("masters", masters, mastersCpuSuggestion(defaults), defaults.min_cpu_millis, t.tier_masters_label);
-  put("dashboards", dashboards, defaults.dashboards.cpu, defaults.dashboards.min_cpu_millis, "Dashboards");
+  if (showMasters) put("masters", masters, defaults.min_cpu_millis, t.tier_masters_label);
+  put("dashboards", dashboards, defaults.dashboards.min_cpu_millis, "Dashboards");
   return err;
+}
+
+/** `4`, `3.5`, `750m` — a CPU as `capacity::fmt_cpu` writes it. */
+function fmtCpu(m) {
+  if (m % 1000 === 0) return String(m / 1000);
+  if (m % 100 === 0) return (m / 1000).toFixed(1);
+  return `${m}m`;
+}
+
+/** Whether `pods` ({pool, cpu, mem}) fit `rooms` (`cluster_capacity.rooms`):
+ *  `capacity::fit` to the letter — best fit, largest first, each pod on the
+ *  server with the least CPU left that still has room for its CPU and its
+ *  memory. `null` = fits; else the first pod with nowhere to go. */
+export function fitPods(rooms, pods) {
+  const left = rooms.map(r => ({ cpu: r.cpu_millis, mem: r.mem_bytes }));
+  const order = [...pods].sort((a, b) => (b.cpu - a.cpu) || (b.mem - a.mem));
+  for (const p of order) {
+    let best = null;
+    for (const l of left) {
+      if (l.cpu >= p.cpu && l.mem >= p.mem && (!best || l.cpu < best.cpu || (l.cpu === best.cpu && l.mem < best.mem))) best = l;
+    }
+    if (!best) {
+      return {
+        pool: p.pool, pods: pods.filter(q => q.pool === p.pool).length, cpu: p.cpu, mem: p.mem,
+        maxCpu: Math.max(0, ...left.map(l => l.cpu)), maxMem: Math.max(0, ...left.map(l => l.mem)),
+      };
+    }
+    best.cpu -= p.cpu;
+    best.mem -= p.mem;
+  }
+  return null;
+}
+
+/** Dashboards' memory request (`k8s::DASHBOARDS_MEM_REQUEST`). */
+const DASHBOARDS_MEM = "512Mi";
+
+/** Every pod the wizard's deployment starts, for the fit: each card's nodes
+ *  (per zone × zones) at its CPU in effect — typed, or the suggestion a
+ *  blank field stands for — and its memory; the masters while they are
+ *  shown; one Dashboards pod. */
+export function wizardPods({ hot, tiers, tiered, showMasters, masters, dashboards, defaults, zones = 1 }) {
+  const out = [];
+  const add = (pool, n, cpu, mem) => {
+    const c = cpuMillis(cpu);
+    const m = qtyBytes(mem);
+    if (!c || Number.isNaN(c) || !m || !(n > 0)) return;
+    for (let i = 0; i < n; i++) out.push({ pool, cpu: c, mem: m });
+  };
+  const eff = (typed, suggestion) => normCpu(typed) || suggestion;
+  add("nodes", (int(hot.nodes) || 0) * zones, eff(hot.cpu, hotCpuSuggestion(hot, tiered, defaults)), hot.memory);
+  COLD_TIERS.forEach(tier => {
+    const row = tiers[tier];
+    if (!row) return;
+    const r = rule(defaults, tier);
+    add(tier, (int(row.nodes) || 0) * zones, eff(row.cpu, derivedCpu(row.memory, r.gb_per_vcpu, defaults.min_cpu_millis)), row.memory);
+  });
+  if (showMasters) add("masters", defaults.masters.count, eff(masters, mastersCpuSuggestion(defaults)), defaults.masters.memory);
+  add("dashboards", 1, eff(dashboards, defaults.dashboards.cpu), DASHBOARDS_MEM);
+  return out;
+}
+
+/** The fit's refusal as a form error on the pool that has nowhere to go
+ *  (`<card>.fit`: hot for `nodes`), in the server's words. */
+export function fitErrors(fit, t, lang) {
+  if (!fit) return {};
+  const key = fit.pool === "nodes" ? "hot" : fit.pool;
+  const label = { hot: t.tier_hot, warm: t.tier_warm, cold: t.tier_cold, masters: t.tier_masters_label, dashboards: "Dashboards" }[key] || key;
+  const cpuShort = fit.cpu > fit.maxCpu, memShort = fit.mem > fit.maxMem;
+  const short = cpuShort && memShort ? t.fit_short_both : cpuShort ? t.fit_short_cpu : memShort ? t.fit_short_mem : t.fit_short_one;
+  return {
+    [`${key}.fit`]: fill(t.fit_err, label, short, fit.pods, fmtCpu(fit.cpu), fmtQty(String(fit.mem), lang),
+      fmtCpu(fit.maxCpu), fmtQty(String(fit.maxMem), lang)),
+  };
+}
+
+/** What the servers have free for pods, above the cards: the largest room
+ *  and the total, and the system's share kept out of both. */
+export function RoomLine({ rooms, lang }) {
+  const t = STR[lang];
+  const big = rooms.reduce((a, r) => ({ cpu: Math.max(a.cpu, r.cpu_millis), mem: Math.max(a.mem, r.mem_bytes) }), { cpu: 0, mem: 0 });
+  const all = rooms.reduce((a, r) => ({ cpu: a.cpu + r.cpu_millis, mem: a.mem + r.mem_bytes }), { cpu: 0, mem: 0 });
+  return (
+    <p className="hint tier-line" data-testid="fit-room">
+      {fill(t.fit_room, rooms.length, fmtCpu(big.cpu), fmtQty(String(big.mem), lang), fmtCpu(all.cpu), fmtQty(String(all.mem), lang))}
+    </p>
+  );
 }
 
 /** "Lifecycle: hot 3d → warm 7d → deleted (10 days)", or the days error. */
