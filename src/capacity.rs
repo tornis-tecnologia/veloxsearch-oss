@@ -56,15 +56,33 @@ fn schedulable(node: &Node) -> bool {
 /// schedulable — and, when Longhorn is the storage, has a Longhorn disk, since
 /// a pod scheduled where its volume cannot be placed never starts.
 pub fn servers(nodes: &[NodeCapacity], longhorn: bool) -> u32 {
+    nodes.iter().filter(|n| is_server(n, longhorn)).count() as u32
+}
+
+fn is_server(n: &NodeCapacity, longhorn: bool) -> bool {
+    n.ready && n.schedulable && (!longhorn || n.storage.is_some())
+}
+
+/// The allocatable CPU (millicores) of the biggest server [`servers`] counts,
+/// 0 when there is none: a pod requesting more never schedules anywhere, so a
+/// CPU above it is refused (ADR-077 amendment 3).
+pub fn max_server_cpu(nodes: &[NodeCapacity], longhorn: bool) -> u64 {
     nodes
         .iter()
-        .filter(|n| n.ready && n.schedulable && (!longhorn || n.storage.is_some()))
-        .count() as u32
+        .filter(|n| is_server(n, longhorn))
+        .map(|n| n.cpu.total)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The server count alone, for the create handler's zones check.
 pub async fn cluster_servers() -> Result<u32> {
     Ok(cluster_capacity().await?.servers)
+}
+
+/// The largest server's CPU alone, for the CPU ceiling of a create or save.
+pub async fn cluster_max_server_cpu() -> Result<u64> {
+    Ok(cluster_capacity().await?.max_server_cpu_millis)
 }
 
 pub async fn cluster_capacity() -> Result<ClusterCapacity> {
@@ -193,8 +211,10 @@ pub async fn cluster_capacity() -> Result<ClusterCapacity> {
         .collect();
 
     let servers = servers(&nodes, storage.is_some());
+    let max_server_cpu_millis = max_server_cpu(&nodes, storage.is_some());
     Ok(ClusterCapacity {
         servers,
+        max_server_cpu_millis,
         nodes,
         cpu: ResUse {
             total: cpu_total,
@@ -466,6 +486,29 @@ mod tests {
         ];
         assert_eq!(servers(&nodes, true), 2);
         assert_eq!(servers(&nodes, false), 3); // no Longhorn: storage is not a criterion
+    }
+
+    #[test]
+    fn max_server_cpu_counts_only_servers() {
+        let n = |millis, schedulable, storage: bool| NodeCapacity {
+            ready: true,
+            schedulable,
+            cpu: ResUse {
+                total: millis,
+                ..Default::default()
+            },
+            storage: storage.then(ResUse::default),
+            ..Default::default()
+        };
+        let nodes = [
+            n(4000, true, true),
+            n(8000, true, true),
+            n(16000, false, true),
+        ];
+        assert_eq!(max_server_cpu(&nodes, false), 8000);
+        let nodes = [n(4000, true, true), n(8000, true, false)];
+        assert_eq!(max_server_cpu(&nodes, true), 4000);
+        assert_eq!(max_server_cpu(&[], false), 0);
     }
 
     #[test]

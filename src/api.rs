@@ -656,6 +656,10 @@ pub struct ClusterCapacity {
     /// ([`crate::capacity::servers`]); the wizard offers zones only from 2.
     #[serde(default)]
     pub servers: u32,
+    /// The allocatable CPU of the biggest of those servers, millicores
+    /// ([`crate::capacity::max_server_cpu`]): the wizard's CPU ceiling.
+    #[serde(default)]
+    pub max_server_cpu_millis: u64,
 }
 
 /// Cluster conformity per ADR-014: which prerequisites are present/serving.
