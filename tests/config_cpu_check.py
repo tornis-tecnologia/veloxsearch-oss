@@ -124,6 +124,26 @@ def main(page, session, name):
         else:
             ok("cfg_cpu_follows_preset")
 
+    # The ceiling holds for the CPU the form follows, not only a typed one
+    # (final review): with a 500m server, large's 1 vCPU must block the save.
+    def small_server(route):
+        data = route.fetch().json()
+        data["max_server_cpu_millis"] = 500
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+    page.route("**/api/cluster_capacity", small_server)
+    open_config(page, name)
+    page.select_option("#cfg-size", "large")
+    try:
+        tid(page, "cpu-err-ceiling").first.wait_for(timeout=15000)
+        if not tid(page, "edit-save").is_disabled():
+            fail("cfg_ceiling_on_follow", "a followed 1 vCPU above a 500m server does not block Save")
+        else:
+            ok("cfg_ceiling_on_follow")
+    except Exception:
+        fail("cfg_ceiling_on_follow", "no ceiling message for a followed 1 vCPU")
+    page.unroute("**/api/cluster_capacity")
+    open_config(page, name)
+
     tid(page, "pool-cpu-dashboards").fill("300m")
     named = save_and_confirm(page)
     if "Dashboards" not in named or "nodes" in named.lower().replace("dashboards", ""):

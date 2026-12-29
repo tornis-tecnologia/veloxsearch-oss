@@ -256,3 +256,15 @@ deployment: the console suggests a value and leaves the field open.
    CPU. The confirm dialog names the pools whose CPU changes; the operator
    rolls those, one node at a time, and nothing else for this. The save stays
    locked while the deployment is not settled (ADR-050).
+6. **The forms check the CPU in effect.** The ceiling is checked in the
+   browser on the CPU a pool will get — typed, or the suggestion a blank
+   field stands for (hot Custom at 48Gi derives 12 vCPU) — so a suggestion
+   above the largest server marks its field instead of surfacing as the
+   server's 400 (or, tiered, as a pod that never schedules). The server keeps
+   checking typed CPU only.
+   *Known gap:* the ceiling is the largest server's allocatable CPU, not its
+   free CPU, and a tenant's ResourceQuota is not checked. A CPU that passes
+   can still leave a rolled pod Pending, and the save lock (ADR-050) then
+   keeps the Config tab from undoing it. That is a follow-up: warn against
+   free CPU, check a tenant's quota, and let a deployment stalled on an
+   unschedulable pod edit its CPU.

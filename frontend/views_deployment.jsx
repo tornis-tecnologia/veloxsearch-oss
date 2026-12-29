@@ -745,9 +745,16 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
   const sameCpu = (a, b) => { const x = cpuMillis(a); return x !== null && !Number.isNaN(x) && x === cpuMillis(b); };
   const poolLabel = n => n === "nodes" ? t.tier_hot : n === "dashboards" ? "Dashboards"
     : n === "masters" ? t.tier_masters_short : (t[`tier_${n}`] || n);
-  const cpuErrs = Object.fromEntries(pools
-    .map(p => [p.name, cpuError(cpuTyped[p.name], p.min, maxCpu, poolLabel(p.name), { ...t, tier_err_cpu: t.cfg_err_cpu })])
-    .filter(([, e]) => e));
+  // A typed CPU is checked whole; one the form follows (hot after a size or
+  // memory change) is what the save sends, so the ceiling holds for it too.
+  // A pool left as it runs is not checked: the save does not touch it.
+  const cpuErrOf = p => {
+    const tt = { ...t, tier_err_cpu: t.cfg_err_cpu };
+    if (normCpu(cpuTyped[p.name])) return cpuError(cpuTyped[p.name], p.min, maxCpu, poolLabel(p.name), tt);
+    const eff = cpuInEffect(p);
+    return sameCpu(eff, p.cpu) ? null : cpuError(eff, 0, maxCpu, poolLabel(p.name), tt);
+  };
+  const cpuErrs = Object.fromEntries(pools.map(p => [p.name, cpuErrOf(p)]).filter(([, e]) => e));
   const cpuChanged = pools.filter(p => !sameCpu(cpuInEffect(p), p.cpu));
   const cpuInvalid = Object.keys(cpuErrs).length > 0;
 
