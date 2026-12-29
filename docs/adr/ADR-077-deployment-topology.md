@@ -241,3 +241,18 @@ deployment: the console suggests a value and leaves the field open.
 4. **Dashboards' CPU is carried.** An existing CR keeps the CPU its
    `spec.dashboards` carries (the `200m`/`500m` every earlier version wrote);
    only a new deployment gets the 250m default, and only a named CPU moves it.
+5. **On a live deployment (the Config tab)** every pool the CR has, and
+   Dashboards, is a row — nodes, memory and disk as facts, the CPU editable,
+   the limit beside it. The deployment's status carries the pools
+   (`ClusterStatus.pools`, read off the CR) so the table needs no second call.
+   A save sends the CPU of exactly the pools whose CPU in effect differs from
+   what they run with, and the server keeps every other CPU **as read**: the
+   save path no longer restates the hot CPU from the size preset or
+   re-derives it from a changed memory (`hot_cpu_on_save` is gone). Instead
+   the form's hot field follows the suggestion while untouched — the
+   preset's CPU after a size change (from memory on a tiered deployment), the
+   memory-derived one after a memory edit — so changing a size still moves
+   the CPU, visibly, and a save that edits only extra settings rewrites no
+   CPU. The confirm dialog names the pools whose CPU changes; the operator
+   rolls those, one node at a time, and nothing else for this. The save stays
+   locked while the deployment is not settled (ADR-050).
