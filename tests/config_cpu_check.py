@@ -124,23 +124,32 @@ def main(page, session, name):
         else:
             ok("cfg_cpu_follows_preset")
 
-    # The ceiling holds for the CPU the form follows, not only a typed one
-    # (final review): with a 500m server, large's 1 vCPU must block the save.
+    # The fit holds for the CPU the form follows, not only a typed one
+    # (ADR-077 amendment 3): one server with 300m free, so large's 1 vCPU × 3
+    # hot pods cannot fit even with the old 500m pods given back.
     def small_server(route):
         data = route.fetch().json()
-        data["max_server_cpu_millis"] = 500
+        data["rooms"] = [{"name": "s0", "cpu_millis": 300, "mem_bytes": 64 << 30}]
         route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
     page.route("**/api/cluster_capacity", small_server)
     open_config(page, name)
+    try:
+        tid(page, "fit-room").first.wait_for(timeout=15000)
+        if "10%" not in tid(page, "fit-room").inner_text():
+            fail("cfg_room_shown", f"room line {tid(page, 'fit-room').inner_text()!r}")
+        else:
+            ok("cfg_room_shown")
+    except Exception:
+        fail("cfg_room_shown", "no free-room line")
     page.select_option("#cfg-size", "large")
     try:
-        tid(page, "cpu-err-ceiling").first.wait_for(timeout=15000)
+        tid(page, "fit-err").first.wait_for(timeout=15000)
         if not tid(page, "edit-save").is_disabled():
-            fail("cfg_ceiling_on_follow", "a followed 1 vCPU above a 500m server does not block Save")
+            fail("cfg_fit_on_follow", "a followed 1 vCPU that does not fit does not block Save")
         else:
-            ok("cfg_ceiling_on_follow")
+            ok("cfg_fit_on_follow")
     except Exception:
-        fail("cfg_ceiling_on_follow", "no ceiling message for a followed 1 vCPU")
+        fail("cfg_fit_on_follow", "no fit error for a followed 1 vCPU")
     page.unroute("**/api/cluster_capacity")
     open_config(page, name)
 

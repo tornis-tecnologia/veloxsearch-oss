@@ -38,6 +38,7 @@ import { relAge } from "./views_status.jsx";
 import { Popup } from "./alerts.jsx";
 import {
   lifecycleWalk, normCpu, cpuError, cpuLimit, cpuMillis, presetRequest, derivedCpu, TIER_DEFAULTS_FALLBACK,
+  qtyBytes, fitPods, fitErrors, RoomLine,
 } from "./views_create_tiers.jsx";
 
 function fmt(s, ...args) {
@@ -693,12 +694,13 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
   // a pool not typed shows the CPU it runs with — hot's follows a size or
   // memory change, since the server no longer re-derives it.
   const [cpuTyped, setCpuTyped] = useState({});
-  const [maxCpu, setMaxCpu] = useState(0);
+  // What the servers have free (ADR-077 amendment 3, the fit). Admin only:
+  // a tenant gets a 403 and no fit here (the server is its stop).
+  const [rooms, setRooms] = useState(null);
   useEffect(() => {
     let live = true;
-    // Admin only (a tenant gets a 403 and no ceiling; the server checks too).
     API.clusterCapacity()
-      .then((c) => { if (live && c) setMaxCpu(c.max_server_cpu_millis || 0); })
+      .then((c) => { if (live && c && Array.isArray(c.rooms)) setRooms(c.rooms); })
       .catch(() => {});
     return () => { live = false; };
   }, []);
@@ -745,18 +747,38 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
   const sameCpu = (a, b) => { const x = cpuMillis(a); return x !== null && !Number.isNaN(x) && x === cpuMillis(b); };
   const poolLabel = n => n === "nodes" ? t.tier_hot : n === "dashboards" ? "Dashboards"
     : n === "masters" ? t.tier_masters_short : (t[`tier_${n}`] || n);
-  // A typed CPU is checked whole; one the form follows (hot after a size or
-  // memory change) is what the save sends, so the ceiling holds for it too.
-  // A pool left as it runs is not checked: the save does not touch it.
-  const cpuErrOf = p => {
-    const tt = { ...t, tier_err_cpu: t.cfg_err_cpu };
-    if (normCpu(cpuTyped[p.name])) return cpuError(cpuTyped[p.name], p.min, maxCpu, poolLabel(p.name), tt);
-    const eff = cpuInEffect(p);
-    return sameCpu(eff, p.cpu) ? null : cpuError(eff, 0, maxCpu, poolLabel(p.name), tt);
-  };
+  // A typed CPU is checked against its floor; whether it fits the servers is
+  // the fit's call below.
+  const cpuErrOf = p => normCpu(cpuTyped[p.name])
+    ? cpuError(cpuTyped[p.name], p.min, 0, poolLabel(p.name), { ...t, tier_err_cpu: t.cfg_err_cpu })
+    : null;
   const cpuErrs = Object.fromEntries(pools.map(p => [p.name, cpuErrOf(p)]).filter(([, e]) => e));
   const cpuChanged = pools.filter(p => !sameCpu(cpuInEffect(p), p.cpu));
-  const cpuInvalid = Object.keys(cpuErrs).length > 0;
+  // The fit (ADR-077 amendment 3): the pods this save rolls — the pools whose
+  // CPU or (hot) memory changes, every replica, and Dashboards when its CPU
+  // changes — must fit what the servers have free. The page does not know
+  // where a pool's pods run, so their current requests are given back to the
+  // largest rooms: optimistic, and the server's exact check is the stop.
+  const memOf = p => p.name === "nodes" ? mem : p.memory;
+  const rolled = pools.filter(p => !sameCpu(cpuInEffect(p), p.cpu)
+    || (p.name === "nodes" && qtyBytes(mem) !== qtyBytes(p.memory)));
+  const demand = rolled.flatMap(p => Array.from({ length: p.name === "dashboards" ? 1 : (p.replicas || 0) }, () => ({
+    pool: p.name, cpu: cpuMillis(cpuInEffect(p)) || 0, mem: qtyBytes(p.name === "dashboards" ? "512Mi" : memOf(p)),
+  })));
+  const given = rooms && [...rooms].sort((a, b) => b.cpu_millis - a.cpu_millis).map(r => ({ ...r }));
+  if (given && given.length) {
+    let i = 0;
+    rolled.filter(p => p.name !== "dashboards").forEach(p => {
+      for (let k = 0; k < (p.replicas || 0); k++, i++) {
+        const r = given[i % given.length];
+        r.cpu_millis += cpuMillis(p.cpu) || 0;
+        r.mem_bytes += qtyBytes(p.memory);
+      }
+    });
+  }
+  const fit = given && demand.length ? fitPods(given, demand) : null;
+  const fitErr = Object.values(fitErrors(fit, t, lang))[0] || null;
+  const cpuInvalid = Object.keys(cpuErrs).length > 0 || !!fitErr;
 
   const dirty = size !== base
     || mem !== (d.mem || preset.mem)
@@ -821,6 +843,7 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
       </FormSection>
 
       <FormSection title={t.cfg_h_pools} desc={t.cfg_d_pools} testid="cfg-pools">
+        {rooms && <RoomLine rooms={rooms} lang={lang} />}
         {pools.length === 0 ? <p className="hint">{t.ov_gathering}</p> : (
           <table className="dtable pool-table">
             <thead>
@@ -834,7 +857,7 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
                   <td className="mono">{p.memory ? fmtQty(p.memory, lang) : "—"}</td>
                   <td className="mono">{p.disk ? fmtQty(p.disk, lang) : "—"}</td>
                   <td>
-                    <input className={`input mono${cpuErrs[p.name] ? " invalid" : ""}`} inputMode="decimal"
+                    <input className={`input mono${cpuErrs[p.name] || (fit && fit.pool === p.name) ? " invalid" : ""}`} inputMode="decimal"
                       aria-label={`${t.cpu_label} ${poolLabel(p.name)}`} data-testid={`pool-cpu-${p.name}`}
                       disabled={!!locked} value={cpuShown(p)}
                       onChange={e => setCpuTyped({ ...cpuTyped, [p.name]: e.target.value })} />
@@ -848,9 +871,11 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
           </table>
         )}
         {Object.entries(cpuErrs).map(([k, e]) => (
-          <div key={k} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}
-            data-testid={e.kind === "ceiling" ? "cpu-err-ceiling" : undefined}>{e.text}</div>
+          <div key={k} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}>{e.text}</div>
         ))}
+        {fitErr && (
+          <div className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }} data-testid="fit-err">{fitErr}</div>
+        )}
       </FormSection>
 
       <FormSection title={t.cfg_h_adv} desc={t.cfg_d_adv} testid="cfg-advanced">
