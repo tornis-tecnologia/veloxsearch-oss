@@ -272,13 +272,14 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const diskNode = advanced ? customDisk.trim() || sz.disk : sz.disk;
   const hotCalc = { ...hot, memory: memNode, disk: diskNode };
   const nodes = tierNodes(active, hot, zones);
-  const { mem: addMem, disk: addDisk } = tierTotals(active, hotCalc, tierDefaults, zones);
+  const { mem: addMem, disk: addDisk } = tierTotals(active, hotCalc, tierDefaults, zones, dedicated,
+    { memory: dashMem, replicas: dashReplicas });
   const capRow = (res, add, total) => {
     if (!res || !total) return null;
     const used = res.used != null && capacity && capacity.metrics_available ? res.used : (res.requested ?? res.used ?? 0);
     const before = (used / total) * 100;
     const after = ((used + add) / total) * 100;
-    return { before, after, over: used + add > total };
+    return { before, after, over: used + add > total, add };
   };
   const capMem = capacity ? capRow(capacity.mem, addMem, capacity.mem && capacity.mem.total) : null;
   const capDisk = capacity && capacity.storage ? capRow(capacity.storage, addDisk, capacity.storage.total) : null;
@@ -347,8 +348,8 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
       {(capMem || capDisk) && (
         <div className="cap">
           <div className="ct">{t.wiz_cap_h}</div>
-          {[[t.wiz_cap_mem, capMem], [t.wiz_cap_disk, capDisk]].filter(([, c]) => c).map(([label, c]) => (
-            <div className="row" key={label}>
+          {[[t.wiz_cap_mem, capMem, "mem"], [t.wiz_cap_disk, capDisk, "disk"]].filter(([, c]) => c).map(([label, c, key]) => (
+            <div className="row" key={label} data-testid={`wiz-cap-${key}`} data-add={c.add}>
               <div className="h"><span>{label}</span><b>{fmtInt(c.before, lang)}% → {fmtInt(Math.min(999, c.after), lang)}%</b></div>
               <div className="bar2">
                 <i className={c.over ? "over" : "add"} style={{ width: `${Math.min(100, c.after)}%` }} />

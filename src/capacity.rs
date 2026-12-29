@@ -492,7 +492,9 @@ pub async fn cluster_capacity() -> Result<ClusterCapacity> {
 /// How many additional deployments of `size` fit, and which resource runs out
 /// first. Uses scheduling headroom (allocatable − requested) for CPU/mem and
 /// the free persistent pool for disk; each deployment costs 3× the per-node
-/// preset request. Disk is only a limiter when a persistent pool is known.
+/// preset request plus its Dashboards pod (ADR-077 amendment 4: a new
+/// deployment's 250m / 1Gi, no disk). Disk is only a limiter when a
+/// persistent pool is known.
 fn deployment_fit(
     size: &str,
     cpu_headroom: u64,
@@ -500,8 +502,10 @@ fn deployment_fit(
     storage_free: Option<u64>,
 ) -> DeploymentFit {
     let (cpu_s, mem_s, disk_s) = crate::k8s::preset_requests(size);
-    let cpu_per = parse_cpu_millis(&cpu_s).max(1) * NODES_PER_DEPLOYMENT;
-    let mem_per = parse_qty_bytes(&mem_s).max(1) * NODES_PER_DEPLOYMENT;
+    let cpu_per = parse_cpu_millis(&cpu_s).max(1) * NODES_PER_DEPLOYMENT
+        + parse_cpu_millis(crate::tiers::DASHBOARDS_CPU);
+    let mem_per = parse_qty_bytes(&mem_s).max(1) * NODES_PER_DEPLOYMENT
+        + parse_qty_bytes(crate::tiers::DASHBOARDS_MEMORY);
     let disk_per = parse_qty_bytes(&disk_s).max(1) * NODES_PER_DEPLOYMENT;
 
     let by_cpu = cpu_headroom / cpu_per;
@@ -945,6 +949,20 @@ mod tests {
         assert_eq!(parse_qty_bytes("1G"), 1_000_000_000);
         assert_eq!(parse_qty_bytes("1048576"), 1_048_576); // plain bytes
         assert_eq!(parse_qty_bytes(""), 0);
+    }
+
+    /// Each deployment the estimate counts carries its Dashboards pod (ADR-077
+    /// amendment 4: 250m CPU, 1Gi memory) beside the 3 nodes of the preset.
+    #[test]
+    fn the_estimate_counts_a_dashboards_pod_per_deployment() {
+        let big = 1u64 << 40;
+        // small = 500m per node: 3 nodes 1500m + Dashboards 250m = 1750m
+        assert_eq!(deployment_fit("small", 1749, big, None).count, 0);
+        assert_eq!(deployment_fit("small", 1750, big, None).count, 1);
+        // memory: 3 x 2Gi + 1Gi = 7Gi
+        let gi = 1u64 << 30;
+        assert_eq!(deployment_fit("small", 100_000, 7 * gi - 1, None).count, 0);
+        assert_eq!(deployment_fit("small", 100_000, 7 * gi, None).count, 1);
     }
 
     #[test]
