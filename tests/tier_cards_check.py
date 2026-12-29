@@ -51,6 +51,11 @@ failures = []
 # The server count `cluster_capacity` answers with; every check sets its own
 # (the dev cluster has one server, so 1 keeps the tier checks on today's path).
 servers = {"n": 1}
+# What every server has free (`cluster_capacity.rooms`, ADR-077 amendment 3);
+# a check that needs other rooms sets its own and puts these back.
+GI = 1 << 30
+ROOMS = [{"name": f"s{i}", "cpu_millis": 8000, "mem_bytes": 64 * GI} for i in range(3)]
+rooms = {"v": ROOMS}
 
 
 def fail(name, msg):
@@ -231,28 +236,32 @@ def cpu_comma_decimal(page):
     ok("cpu_comma_decimal")
 
 
-def cpu_floor_and_ceiling(page):
+def cpu_floor(page):
     open_wizard(page)
     next_step(page)
     tid(page, "tier-hot-cpu").fill("400m")
     if not tid(page, "wizard-next").is_disabled():
-        return fail("cpu_floor_and_ceiling", "400m does not block Next")
-    tid(page, "tier-hot-cpu").fill("9")
-    # The ceiling is known once `cluster_capacity` answers (the mock fetches
-    # the real one first, ~1s on a busy cluster): wait for it, not a fixed beat.
+        return fail("cpu_floor", "400m does not block Next")
+    ok("cpu_floor")
+
+
+def fit_room_shown(page):
+    open_wizard(page)
+    next_step(page)
     try:
-        tid(page, "cpu-err-ceiling").first.wait_for(timeout=15000)
+        tid(page, "fit-room").first.wait_for(timeout=15000)
     except Exception:
-        return fail("cpu_floor_and_ceiling", "no ceiling message")
-    if not tid(page, "wizard-next").is_disabled():
-        return fail("cpu_floor_and_ceiling", "9 vCPU on an 8 vCPU server does not block Next")
-    ok("cpu_floor_and_ceiling")
+        return fail("fit_room_shown", "no free-room line")
+    text = tid(page, "fit-room").inner_text()
+    if "8" not in text or "10%" not in text:
+        return fail("fit_room_shown", f"room line {text!r}")
+    ok("fit_room_shown")
 
 
-def cpu_ceiling_on_suggestion(page):
-    """The ceiling holds for the CPU in effect, not only a typed one (final
-    review): hot Custom at 48Gi derives 12 vCPU, above the mocked 8 — untiered
-    (the derived CPU is sent) and tiered (the server derives the same)."""
+def fit_blocks_on_cpu(page):
+    """The CPU in effect must fit what the servers have free (ADR-077
+    amendment 3): hot Custom at 48Gi suggests 12 vCPU, above any 8 vCPU room —
+    untiered (sent) and tiered (derived by the server) alike; 4 vCPU fits."""
     for tiered in (False, True):
         open_wizard(page)
         next_step(page)
@@ -262,15 +271,35 @@ def cpu_ceiling_on_suggestion(page):
         page.fill("#create-mem", "48Gi")
         page.fill("#create-disk", "100Gi")
         try:
-            tid(page, "cpu-err-ceiling").first.wait_for(timeout=15000)
+            tid(page, "fit-err").first.wait_for(timeout=15000)
         except Exception:
-            return fail("cpu_ceiling_on_suggestion", f"tiered={tiered}: no ceiling message for a suggested 12 vCPU")
+            return fail("fit_blocks_on_cpu", f"tiered={tiered}: no fit error for a suggested 12 vCPU")
         if not tid(page, "wizard-next").is_disabled():
-            return fail("cpu_ceiling_on_suggestion", f"tiered={tiered}: a suggested 12 vCPU does not block Next")
+            return fail("fit_blocks_on_cpu", f"tiered={tiered}: 12 vCPU does not block Next")
         tid(page, "tier-hot-cpu").fill("4")
-        if tid(page, "cpu-err-ceiling").count():
-            return fail("cpu_ceiling_on_suggestion", f"tiered={tiered}: a typed 4 vCPU still shows the ceiling")
-    ok("cpu_ceiling_on_suggestion")
+        page.wait_for_timeout(200)
+        if tid(page, "fit-err").count():
+            return fail("fit_blocks_on_cpu", f"tiered={tiered}: 4 vCPU still refused: {tid(page, 'fit-err').first.inner_text()!r}")
+    ok("fit_blocks_on_cpu")
+
+
+def fit_blocks_on_memory(page):
+    rooms["v"] = [{"name": f"s{i}", "cpu_millis": 32000, "mem_bytes": 4 * GI} for i in range(3)]
+    try:
+        open_wizard(page)
+        next_step(page)
+        tid(page, "tier-hot-size").select_option("custom")
+        page.fill("#create-mem", "6Gi")
+        page.fill("#create-disk", "100Gi")
+        try:
+            tid(page, "fit-err").first.wait_for(timeout=15000)
+        except Exception:
+            return fail("fit_blocks_on_memory", "no fit error for 6Gi pods on 4Gi rooms")
+        if not tid(page, "wizard-next").is_disabled():
+            return fail("fit_blocks_on_memory", "6Gi on 4Gi rooms does not block Next")
+        ok("fit_blocks_on_memory")
+    finally:
+        rooms["v"] = ROOMS
 
 
 def cpu_masters_dropped(page):
@@ -418,7 +447,7 @@ with sync_playwright() as p:
         except Exception:
             data = {}
         data["servers"] = servers["n"]
-        data["max_server_cpu_millis"] = 8000
+        data["rooms"] = rooms["v"]
         route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
 
     page.route("**/api/cluster_capacity", capacity)
@@ -446,8 +475,10 @@ with sync_playwright() as p:
         lambda: cpu_hot_preset_open(page),
         lambda: cpu_payload_map(page),
         lambda: cpu_comma_decimal(page),
-        lambda: cpu_floor_and_ceiling(page),
-        lambda: cpu_ceiling_on_suggestion(page),
+        lambda: cpu_floor(page),
+        lambda: fit_room_shown(page),
+        lambda: fit_blocks_on_cpu(page),
+        lambda: fit_blocks_on_memory(page),
         lambda: cpu_masters_dropped(page),
         lambda: tiered_preset_cpu_total(page),
         lambda: zones_one_server(page),

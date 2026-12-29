@@ -28,7 +28,7 @@ import {
   HotCard, TierCard, MastersLine, LifecycleLine, ZoneChoice, TIER_DEFAULTS_FALLBACK, CUSTOM,
   initialTiers, isTiered, hasMasters, tierErrors, tierNodes, tierTotals, tierDaysTotal,
   tiersPayload, tierLines, lifecycleWalk, zonesOffered, defaultZones, perZoneDefault, resolveTiers,
-  DashboardsLine, cpuPayload, lineCpuErrors, hotCpuSuggestion,
+  DashboardsLine, cpuPayload, lineCpuErrors, hotCpuSuggestion, fitPods, wizardPods, fitErrors, RoomLine,
 } from "./views_create_tiers.jsx";
 
 const PURPOSES = ["observability", "security", "search"];
@@ -235,11 +235,17 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const resolved = resolveTiers(tiers, zones, tierDefaults);
   const active = tiered ? resolved : { ...resolved, warm: null, cold: null };
   const masters = hasMasters(active, hot, tierDefaults, zones);
-  // The CPU ceiling: the largest server's CPU (admin only, like the capacity).
-  const maxCpu = (capacity && capacity.max_server_cpu_millis) || 0;
+  // The fit (ADR-077 amendment 3): every pod the deployment starts must fit
+  // what the servers have free, less the system's 10% — admin only, like the
+  // capacity (a tenant gets none, and the server is the stop for it).
+  const rooms = capacity && Array.isArray(capacity.rooms) ? capacity.rooms : null;
+  const fit = rooms ? fitPods(rooms, wizardPods({
+    hot, tiers: active, tiered, showMasters: masters, masters: mastersCpu, dashboards: dashCpu, defaults: tierDefaults, zones,
+  })) : null;
   const tierErr = {
-    ...tierErrors(active, hot, tierDefaults, t, zones, maxCpu),
-    ...lineCpuErrors({ masters: mastersCpu, dashboards: dashCpu, showMasters: masters, defaults: tierDefaults, maxCpu, t }),
+    ...tierErrors(active, hot, tierDefaults, t, zones),
+    ...lineCpuErrors({ masters: mastersCpu, dashboards: dashCpu, showMasters: masters, defaults: tierDefaults, t }),
+    ...fitErrors(fit, t, lang),
   };
   const tiersInvalid = Object.keys(tierErr).length > 0;
   const retDays = purpose === "search" ? null
@@ -421,6 +427,7 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
               {offered > 0 && (
                 <ZoneChoice offered={offered} servers={capacity.servers} zones={zones} onZones={setZoneChoice} lang={lang} />
               )}
+              {rooms && <RoomLine rooms={rooms} lang={lang} />}
               <div className="tier-cards">
                 <HotCard hot={hot} onHot={onHot} presets={sizes} fit={fitFor(size)} tiers={tiers} onTiers={setTiers}
                   tiered={tiered} zones={zones} defaults={tierDefaults} errors={tierErr} lang={lang} />
