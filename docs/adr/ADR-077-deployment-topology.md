@@ -286,3 +286,54 @@ deployment: the console suggests a value and leaves the field open.
    save lock (ADR-050) then keeps the Config tab from undoing it. Follow-up:
    check a tenant's quota, and let a deployment stalled on an unschedulable
    pod edit its CPU.
+
+## Amendment 4 — dedicated ML / coordinating pools and Dashboards sizing (part of #292 / #293)
+
+The topology model already read, rendered and carried `ml` and `coord`, and
+`tiers.rs` already had their CPU rule; nothing created or edited them, and
+Dashboards' memory was a literal (512Mi request / 1Gi limit). Decisions:
+
+1. **Dedicated pools are optional, sized field by field:** node count,
+   memory (request = limit), disk, and CPU (suggested from memory — 1 vCPU
+   per 2 GB on ML, per 4 GB on coordinating — limit 2×, floor 500m). Defaults
+   ML 1 × 4Gi / 20Gi, coordinating 2 × 4Gi / 10Gi; 1–10 nodes, the node
+   memory bounds, a disk of at least 5Gi (`tiers::DEDICATED_*`, served by
+   `GET /api/tier_defaults` → `dedicated`). The count is the total, not per
+   zone (they hold no shards); on a zoned deployment a new one gets the same
+   hard spread as every new pool, at create and when a save adds it.
+2. **Roles:** ML is `["ml"]`; coordinating is `[]`
+   (`topology::COORD_ROLES`). The CRD wants `roles` present, not non-empty.
+   Checked live on operator 3.0.0 before this shipped: a pool patched in with
+   `roles: []` booted Ready with no restart, logged `roles []`, joined the
+   cluster, and `_cat/nodes` shows its `node.roles` as `-` (coordinating
+   only). `Pool::from_value` reads `[]` back as `[]`, so a save never turns it
+   into a data node.
+3. **The masters rule counts them at create** (#292): hot + warm + cold + ML +
+   coordinating > 5 ⇒ 3 dedicated masters
+   (`Topology::with_new_dedicated`). **A save never adds masters**: moving the
+   cluster manager is #294's migration, so a save that adds or grows a
+   dedicated pool past 5 nodes proceeds as it is.
+4. **A save adds, resizes or removes** ML / coordinating
+   (`Topology::with_dedicated` / `without`; the body's `dedicated` map, an
+   object = add or resize, `null` = remove). A resize keeps the CPU as read
+   unless one is named (amendment 3's rule); the disk obeys the hot pool's
+   resize guard (#16) — never shrinks, grows only where volumes expand. A
+   removed pool is drained by the operator (`smartScaler`) — fast, no shards
+   — and its PVCs stay behind; re-adding it reuses them. An edit the
+   deployment cannot take (another pool, a pool it lacks, a CPU named for a
+   pool it lacks, a disk shrink) is a `topology::PoolEditError`: a 400, like
+   the fit's refusal.
+5. **Dashboards' memory is one number** (request = limit, ADR-035), 1Gi on a
+   new deployment, at least 512Mi; a CR keeps what it carries until memory is
+   named, and one without any reads as 512Mi / 1Gi. **Its replicas (1–3)**
+   live on the annotation `veloxsearch.ai/dashboards-replicas` (absent = 1),
+   because `spec.dashboards.replicas` is 0 while the first-boot or
+   remediation hold (ADR-063) is on: the hold's release starts the desired
+   count instead of 1, and a save writes it only when no hold is on. The fit
+   counts every desired Dashboards pod, at its CPU and memory, on a create and
+   whenever its CPU, memory or replicas change (its Deployment surges: nothing
+   given back). The status carries `dashboards_memory` and
+   `dashboards_replicas`.
+6. **The wizard** adds two collapsed cards after the tier cards (machine
+   learning, coordinating) and memory / replicas on the Dashboards line; the
+   masters line, the fit and the field checks include them.
