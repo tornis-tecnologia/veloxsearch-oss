@@ -1266,7 +1266,7 @@ pub async fn create_cluster(
     let mut spec = cluster_spec(
         name,
         general,
-        dashboards_spec(&dash_version, dashboards_replicas),
+        dashboards_spec(&dash_version, dashboards_replicas, ("200m", "500m")),
         topology.render(&node_persistence(longhorn_sc)),
     );
     carry_restart_stamps(&mut spec, existing.as_ref().map(|o| &o.data));
@@ -5398,16 +5398,43 @@ const HOLD_WATCH_POLLS: u32 = 90;
 
 /// `spec.dashboards` as `create_cluster` applies it. Pure, so the rendering
 /// is testable without a cluster.
-fn dashboards_spec(version: &str, replicas: i64) -> serde_json::Value {
+fn dashboards_spec(version: &str, replicas: i64, cpu: (&str, &str)) -> serde_json::Value {
     serde_json::json!({
         "enable": true,
         "version": version,
         "replicas": replicas,
         "resources": {
-            "requests": { "memory": "512Mi", "cpu": "200m" },
-            "limits": { "memory": "1Gi", "cpu": "500m" }
+            "requests": { "memory": "512Mi", "cpu": cpu.0 },
+            "limits": { "memory": "1Gi", "cpu": cpu.1 }
         }
     })
+}
+
+/// `spec.dashboards`' CPU `(request, limit)` as stored, when both are there.
+fn dashboards_cpu_of(data: &serde_json::Value) -> Option<(String, String)> {
+    let at = |side: &str| {
+        data.pointer(&format!("/spec/dashboards/resources/{side}/cpu"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    };
+    Some((at("requests")?, at("limits")?))
+}
+
+/// The Dashboards CPU an apply writes (ADR-077 amendment 3): the one the
+/// request names, else what the CR carries — a save never moves it — else,
+/// on a CR written before Dashboards had any, the `200m`/`500m` every
+/// earlier version wrote, and on a new deployment [`crate::tiers::DASHBOARDS_CPU`].
+fn dashboards_cpu_for_apply(
+    existing: Option<&serde_json::Value>,
+    cpu: &crate::tiers::CpuMap,
+) -> (String, String) {
+    if let Some(named) = cpu.get(&crate::tiers::CpuPool::Dashboards) {
+        return named.clone();
+    }
+    match existing {
+        Some(cr) => dashboards_cpu_of(cr).unwrap_or_else(|| ("200m".into(), "500m".into())),
+        None => (crate::tiers::DASHBOARDS_CPU.into(), "500m".into()),
+    }
 }
 
 /// `spec.dashboards.replicas` as stored. Absent reads as the CRD default
@@ -8340,7 +8367,7 @@ mod tests {
         let spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1),
+            dashboards_spec("3.0.0", 1, ("200m", "500m")),
             topology.render(&node_persistence(true)),
         );
         let pools = spec["nodePools"].as_array().unwrap();
@@ -8368,7 +8395,7 @@ mod tests {
         let mut spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1),
+            dashboards_spec("3.0.0", 1, ("200m", "500m")),
             vec![ml, hot],
         );
         carry_restart_stamps(&mut spec, Some(&cr));
@@ -8403,7 +8430,7 @@ mod tests {
         let mut spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1),
+            dashboards_spec("3.0.0", 1, ("200m", "500m")),
             topology.render(&node_persistence(true)),
         );
         carry_restart_stamps(&mut spec, Some(&cr));
@@ -8624,14 +8651,14 @@ mod tests {
 
     #[test]
     fn a_held_dashboards_spec_renders_zero_replicas() {
-        let held = dashboards_spec("3.3.0", 0);
+        let held = dashboards_spec("3.3.0", 0, ("200m", "500m"));
         assert_eq!(held["replicas"], 0);
         assert_eq!(
             held["enable"], true,
             "held is not disabled: the Deployment must exist"
         );
         assert_eq!(held["version"], "3.3.0");
-        assert_eq!(dashboards_spec("3.3.0", 1)["replicas"], 1);
+        assert_eq!(dashboards_spec("3.3.0", 1, ("200m", "500m"))["replicas"], 1);
     }
 
     /// What the API server stores after the operator's first full update of a
@@ -8650,7 +8677,7 @@ mod tests {
 
     #[test]
     fn a_hold_the_operator_rewrote_to_one_is_enforced_again() {
-        let sent = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 0) } });
+        let sent = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 0, ("200m", "500m")) } });
         assert_eq!(dashboards_replicas_of(&sent), 0);
         let stored = operator_first_write(&sent);
         // the stored CR is NOT what we sent — the premise the first cut missed
@@ -8666,7 +8693,7 @@ mod tests {
             HoldStep::Nothing
         );
         // a nonzero replicas survives the same round trip untouched
-        let running = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1) } });
+        let running = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")) } });
         assert_eq!(dashboards_replicas_of(&operator_first_write(&running)), 1);
         // absent reads as the CRD default, as the API server would store it
         assert_eq!(dashboards_replicas_of(&serde_json::json!({})), 1);
@@ -8742,7 +8769,7 @@ mod tests {
         // Operator 3.0.x has no probe or strategy field under
         // spec.dashboards; an unknown field would be pruned by the API server
         // and read as a fix that is not there.
-        let spec = dashboards_spec("3.3.0", 0);
+        let spec = dashboards_spec("3.3.0", 0, ("200m", "500m"));
         let keys: Vec<&str> = spec
             .as_object()
             .unwrap()
@@ -10489,7 +10516,7 @@ mod tests {
             let spec = cluster_spec(
                 "prod",
                 general,
-                dashboards_spec(&dash, dash_replicas),
+                dashboards_spec(&dash, dash_replicas, ("200m", "500m")),
                 legacy_pools(3, "10Gi", "2Gi", "500m", "1"),
             );
             assert_eq!(spec["confMgmt"]["smartScaler"], true, "{spec}");
@@ -10569,7 +10596,7 @@ mod tests {
     fn cr_restart(stamp: Option<&str>) -> serde_json::Value {
         let mut cr = serde_json::json!({ "spec": {
             "nodePools": legacy_pools(3, "30Gi", "4Gi", "500m", "2"),
-            "dashboards": dashboards_spec("2.19.1", 1),
+            "dashboards": dashboards_spec("2.19.1", 1, ("200m", "500m")),
         }});
         if let Some(s) = stamp {
             cr["spec"]["nodePools"][0]["annotations"] =
@@ -10653,7 +10680,7 @@ mod tests {
             cluster_spec(
                 "c",
                 serde_json::json!({ "version": "2.19.1" }),
-                dashboards_spec("2.19.1", 1),
+                dashboards_spec("2.19.1", 1, ("200m", "500m")),
                 legacy_pools(3, "30Gi", "4Gi", "500m", "2"),
             )
         };
@@ -11182,7 +11209,7 @@ mod tests {
         let spec = cluster_spec(
             name,
             general,
-            dashboards_spec(&versions_of(None).1, 0),
+            dashboards_spec(&versions_of(None).1, 0, ("200m", "500m")),
             topology.render(&node_persistence(false)),
         );
         let list = serde_json::json!({
@@ -11275,5 +11302,38 @@ mod tests {
             retention_from(&labels, &annotations).tiers.as_deref(),
             Some("hot=3d,warm=7d,cold=14d")
         );
+    }
+
+    #[test]
+    fn dashboards_cpu_is_carried_unless_named() {
+        use crate::tiers::{CpuMap, CpuPool};
+        let none = CpuMap::new();
+        assert_eq!(
+            dashboards_cpu_for_apply(None, &none),
+            ("250m".to_string(), "500m".to_string())
+        );
+        let legacy = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")) } });
+        assert_eq!(
+            dashboards_cpu_for_apply(Some(&legacy), &none),
+            ("200m".to_string(), "500m".to_string())
+        );
+        let bare = serde_json::json!({ "spec": { "dashboards": { "enable": true } } });
+        assert_eq!(
+            dashboards_cpu_for_apply(Some(&bare), &none),
+            ("200m".to_string(), "500m".to_string())
+        );
+        let named: CpuMap = [(
+            CpuPool::Dashboards,
+            ("300m".to_string(), "600m".to_string()),
+        )]
+        .into();
+        assert_eq!(
+            dashboards_cpu_for_apply(Some(&legacy), &named),
+            ("300m".to_string(), "600m".to_string())
+        );
+        let spec = dashboards_spec("3.3.0", 1, ("300m", "600m"));
+        assert_eq!(spec["resources"]["requests"]["cpu"], "300m");
+        assert_eq!(spec["resources"]["limits"]["cpu"], "600m");
+        assert_eq!(spec["resources"]["requests"]["memory"], "512Mi");
     }
 }

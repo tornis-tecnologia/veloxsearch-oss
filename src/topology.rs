@@ -632,6 +632,26 @@ impl Topology {
         self
     }
 
+    /// Set the CPU of every pool `cpu` names (ADR-077 amendment 3) — already
+    /// checked by [`tiers::parse_cpu`]; Dashboards is not a node pool and is
+    /// left to its own spec. A pool read off a CR renders the change through
+    /// [`Pool::render`]'s field-wise carry, so nothing else on it moves. A
+    /// named pool the deployment does not have is refused: a save never adds
+    /// a pool by naming its CPU.
+    pub fn with_cpu(mut self, cpu: &tiers::CpuMap) -> Result<Topology> {
+        for (pool, (request, limit)) in cpu {
+            let tiers::CpuPool::Pool(kind) = *pool else {
+                continue;
+            };
+            let Some(p) = self.pools.iter_mut().find(|p| p.kind == kind) else {
+                bail!("the deployment has no {:?} pool", kind.component());
+            };
+            p.cpu_request = request.clone();
+            p.cpu_limit = limit.clone();
+        }
+        Ok(self)
+    }
+
     /// Spread a NEW deployment's pools over `zones` servers (ADR-077
     /// amendment 2). One zone is today's manifest, untouched; a pool read off
     /// a CR is not changed (a save restates its spread as read).
@@ -1240,5 +1260,94 @@ mod tests {
     fn an_untiered_pool_never_gets_an_additional_config() {
         let pools = Topology::legacy(3, "10Gi", "2Gi", "500m", "1").render(&longhorn());
         assert!(pools[0].get("additionalConfig").is_none());
+    }
+
+    fn cpu_map(entries: &[(tiers::CpuPool, &str, &str)]) -> tiers::CpuMap {
+        entries
+            .iter()
+            .map(|(p, r, l)| (*p, (r.to_string(), l.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn a_cpu_map_changes_only_the_named_pools() {
+        use tiers::CpuPool::Pool as P;
+        let set = TierSet {
+            hot: size(3),
+            warm: Some(size(3)),
+            cold: None,
+        };
+        let warm_before = Topology::tiered(&set).pools()[1].clone();
+        let t = Topology::tiered(&set)
+            .with_cpu(&cpu_map(&[
+                (P(PoolKind::Hot), "2", "4"),
+                (P(PoolKind::Masters), "1", "2"),
+            ]))
+            .unwrap();
+        let by = |k: PoolKind| t.pools().iter().find(|p| p.kind == k).unwrap().clone();
+        assert_eq!(
+            (
+                by(PoolKind::Hot).cpu_request.as_str(),
+                by(PoolKind::Hot).cpu_limit.as_str()
+            ),
+            ("2", "4")
+        );
+        assert_eq!(
+            (
+                by(PoolKind::Masters).cpu_request.as_str(),
+                by(PoolKind::Masters).cpu_limit.as_str()
+            ),
+            ("1", "2")
+        );
+        assert_eq!(by(PoolKind::Warm), warm_before);
+    }
+
+    #[test]
+    fn a_cpu_map_naming_a_missing_pool_is_refused() {
+        let e = Topology::legacy(3, "10Gi", "2Gi", "500m", "1")
+            .with_cpu(&cpu_map(&[(
+                tiers::CpuPool::Pool(PoolKind::Cold),
+                "1",
+                "2",
+            )]))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("cold"), "{e:#}");
+    }
+
+    #[test]
+    fn a_cpu_map_ignores_dashboards() {
+        let t = Topology::legacy(3, "10Gi", "2Gi", "500m", "1");
+        let same = t
+            .clone()
+            .with_cpu(&cpu_map(&[(tiers::CpuPool::Dashboards, "300m", "600m")]))
+            .unwrap();
+        assert_eq!(same, t);
+    }
+
+    #[test]
+    fn a_read_pool_takes_only_its_new_cpu() {
+        let data = cr(json!([
+            { "component": "nodes", "replicas": 3, "diskSize": "10Gi", "roles": ["data", "ingest"],
+              "resources": { "requests": { "memory": "2Gi", "cpu": "500m" }, "limits": { "memory": "2Gi", "cpu": "1" } } },
+            { "component": "warm", "replicas": 2, "diskSize": "256Gi", "roles": ["data"],
+              "nodeSelector": { "disk": "hdd" },
+              "resources": { "requests": { "memory": "2Gi", "cpu": "500m" }, "limits": { "memory": "2Gi", "cpu": "2" } } }
+        ]));
+        let pools = Topology::from_cr(&data)
+            .unwrap()
+            .unwrap()
+            .with_cpu(&cpu_map(&[(
+                tiers::CpuPool::Pool(PoolKind::Warm),
+                "1",
+                "2",
+            )]))
+            .unwrap()
+            .render(&longhorn());
+        let warm = &pools[1];
+        assert_eq!(warm["nodeSelector"], json!({ "disk": "hdd" }));
+        assert_eq!(warm["resources"]["requests"]["cpu"], "1");
+        assert_eq!(warm["resources"]["limits"]["cpu"], "2");
+        assert_eq!(warm["resources"]["requests"]["memory"], "2Gi");
+        assert_eq!(warm["resources"]["limits"]["memory"], "2Gi");
     }
 }
