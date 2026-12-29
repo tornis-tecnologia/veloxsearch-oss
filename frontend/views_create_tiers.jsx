@@ -261,8 +261,12 @@ export function tierErrors(tiers, hot, defaults, t, zones = 1, maxCpu = 0) {
         : fill(t.tier_err_nodes, label, r.min_nodes);
     }
     // The CPU field is always open (ADR-077 amendment 3): checked whenever
-    // something is typed, tiered or not.
-    const cpu = cpuError(row.cpu, defaults.min_cpu_millis, maxCpu, label, t);
+    // something is typed, tiered or not. Blank, the suggestion is what the
+    // pool gets, so the ceiling holds for it too (its floor always does).
+    const cpu = normCpu(row.cpu)
+      ? cpuError(row.cpu, defaults.min_cpu_millis, maxCpu, label, t)
+      : cpuError(tier === "hot" ? hotCpuSuggestion(row, tiered, defaults)
+        : derivedCpu(row.memory, r.gb_per_vcpu, defaults.min_cpu_millis), 0, maxCpu, label, t);
     if (cpu) err[`${tier}.${cpu.kind === "ceiling" ? "cpu_max" : "cpu"}`] = cpu.text;
     if (!sizeRules) return;
     const mem = qtyBytes(row.memory);
@@ -577,12 +581,13 @@ export function DashboardsLine({ defaults, cpu = "", onCpu = () => {}, errors = 
 /** The masters' and Dashboards' CPU errors, keyed like `tierErrors`. */
 export function lineCpuErrors({ masters, dashboards, showMasters, defaults, maxCpu, t }) {
   const err = {};
-  const put = (key, value, min, label) => {
-    const e = cpuError(value, min, maxCpu, label, t);
+  // Blank = the suggestion, which the ceiling holds for too (as `tierErrors`).
+  const put = (key, value, suggestion, min, label) => {
+    const e = normCpu(value) ? cpuError(value, min, maxCpu, label, t) : cpuError(suggestion, 0, maxCpu, label, t);
     if (e) err[`${key}.${e.kind === "ceiling" ? "cpu_max" : "cpu"}`] = e.text;
   };
-  if (showMasters) put("masters", masters, defaults.min_cpu_millis, t.tier_masters_label);
-  put("dashboards", dashboards, defaults.dashboards.min_cpu_millis, "Dashboards");
+  if (showMasters) put("masters", masters, mastersCpuSuggestion(defaults), defaults.min_cpu_millis, t.tier_masters_label);
+  put("dashboards", dashboards, defaults.dashboards.cpu, defaults.dashboards.min_cpu_millis, "Dashboards");
   return err;
 }
 

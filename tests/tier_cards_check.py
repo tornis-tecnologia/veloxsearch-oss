@@ -249,6 +249,30 @@ def cpu_floor_and_ceiling(page):
     ok("cpu_floor_and_ceiling")
 
 
+def cpu_ceiling_on_suggestion(page):
+    """The ceiling holds for the CPU in effect, not only a typed one (final
+    review): hot Custom at 48Gi derives 12 vCPU, above the mocked 8 — untiered
+    (the derived CPU is sent) and tiered (the server derives the same)."""
+    for tiered in (False, True):
+        open_wizard(page)
+        next_step(page)
+        if tiered:
+            tid(page, "tier-add-warm").click()
+        tid(page, "tier-hot-size").select_option("custom")
+        page.fill("#create-mem", "48Gi")
+        page.fill("#create-disk", "100Gi")
+        try:
+            tid(page, "cpu-err-ceiling").first.wait_for(timeout=15000)
+        except Exception:
+            return fail("cpu_ceiling_on_suggestion", f"tiered={tiered}: no ceiling message for a suggested 12 vCPU")
+        if not tid(page, "wizard-next").is_disabled():
+            return fail("cpu_ceiling_on_suggestion", f"tiered={tiered}: a suggested 12 vCPU does not block Next")
+        tid(page, "tier-hot-cpu").fill("4")
+        if tid(page, "cpu-err-ceiling").count():
+            return fail("cpu_ceiling_on_suggestion", f"tiered={tiered}: a typed 4 vCPU still shows the ceiling")
+    ok("cpu_ceiling_on_suggestion")
+
+
 def cpu_masters_dropped(page):
     open_wizard(page)
     next_step(page)
@@ -423,6 +447,7 @@ with sync_playwright() as p:
         lambda: cpu_payload_map(page),
         lambda: cpu_comma_decimal(page),
         lambda: cpu_floor_and_ceiling(page),
+        lambda: cpu_ceiling_on_suggestion(page),
         lambda: cpu_masters_dropped(page),
         lambda: tiered_preset_cpu_total(page),
         lambda: zones_one_server(page),
