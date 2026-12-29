@@ -946,6 +946,11 @@ pub struct CreateOverrides {
     /// amendment 3), already checked by `tiers::parse_cpu`. Create and save
     /// alike; a pool not named keeps its suggested (create) or read (save) CPU.
     pub cpu: crate::tiers::CpuMap,
+    /// What the servers have free (ADR-077 amendment 3, the fit): `Some` for
+    /// an admin whose listing worked, and then the pods this apply would
+    /// start must fit in it; `None` = no fit check (a tenant, or a failed
+    /// listing).
+    pub rooms: Option<Vec<crate::api::ServerRoom>>,
 }
 
 /// The zones an apply renders for: a new deployment's request, or what an
