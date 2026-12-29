@@ -1296,7 +1296,13 @@ pub async fn create_cluster(
         pods.extend(dashboards_demand(
             &dash_cpu,
             dash_before.as_deref(),
-            u32::try_from(dashboards_replicas).unwrap_or(1),
+            // A new deployment's Dashboards is held at 0 until first boot
+            // and then started: its pod is counted now.
+            if existing.is_none() {
+                1
+            } else {
+                u32::try_from(dashboards_replicas).unwrap_or(1)
+            },
         ));
         let given = if back.is_empty() {
             Ok(BTreeMap::new())
