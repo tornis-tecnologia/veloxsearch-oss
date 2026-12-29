@@ -151,6 +151,75 @@ pub fn cpu_from_request(request: &str) -> Result<(String, String), String> {
     Ok((cpu_quantity(millis), cpu_quantity(millis * 2)))
 }
 
+/// What a CPU request can be set on (ADR-077 amendment 3): one of the
+/// deployment's node pools, or its Dashboards. The key is the pool's
+/// component (`nodes`, `warm`, …) or `dashboards`, as the API's `cpu` map
+/// names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CpuPool {
+    Pool(PoolKind),
+    Dashboards,
+}
+
+impl CpuPool {
+    pub fn from_key(k: &str) -> Option<CpuPool> {
+        if k == "dashboards" {
+            return Some(CpuPool::Dashboards);
+        }
+        PoolKind::from_component(k).map(CpuPool::Pool)
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            CpuPool::Pool(kind) => kind.component(),
+            CpuPool::Dashboards => "dashboards",
+        }
+    }
+}
+
+/// Each named pool's `(request, limit)`, already checked.
+pub type CpuMap = std::collections::BTreeMap<CpuPool, (String, String)>;
+
+/// A new deployment's Dashboards CPU request (limit twice it, 500m — the
+/// limit Dashboards always had). An existing CR keeps whatever it carries.
+pub const DASHBOARDS_CPU: &str = "250m";
+
+/// Dashboards is a Node.js server, not a JVM: it idles far below a data node.
+pub const DASHBOARDS_MIN_CPU_MILLIS: u64 = 100;
+
+/// The `(request, limit)` for a CPU request typed for `pool`: the limit is
+/// twice it (the one rule, ADR-077 amendment 3). Refused below the pool's
+/// floor; whether it fits the servers is the fit's call
+/// ([`crate::capacity::fit`]), which sees every pod of the request at once.
+pub fn cpu_override(pool: CpuPool, request: &str) -> Result<(String, String), String> {
+    let millis = parse_cpu_millis(request)
+        .ok_or_else(|| format!("invalid CPU '{request}': use a quantity like 2 or 1500m"))?;
+    let (floor, who) = match pool {
+        CpuPool::Dashboards => (DASHBOARDS_MIN_CPU_MILLIS, "Dashboards needs"),
+        CpuPool::Pool(_) => (MIN_CPU_MILLIS, "a node needs"),
+    };
+    if millis < floor {
+        return Err(format!("CPU {request} is below the {floor}m minimum {who}"));
+    }
+    Ok((cpu_quantity(millis), cpu_quantity(millis * 2)))
+}
+
+/// The API's `cpu` map, checked: every key a pool or `dashboards`, every
+/// value through [`cpu_override`]. A blank value names nothing (the form
+/// leaves a field it did not change empty).
+pub fn parse_cpu(req: &std::collections::BTreeMap<String, String>) -> Result<CpuMap, String> {
+    let mut out = CpuMap::new();
+    for (k, v) in req {
+        let pool = CpuPool::from_key(k).ok_or_else(|| format!("cpu: {k:?} is not a pool"))?;
+        if v.trim().is_empty() {
+            continue;
+        }
+        let cpu = cpu_override(pool, v).map_err(|e| format!("{k}: {e}"))?;
+        out.insert(pool, cpu);
+    }
+    Ok(out)
+}
+
 /// The `(request, limit)` CPU a pool of `kind` gets from its memory. `None`
 /// when `memory` is not a quantity (the caller's memory check reports that).
 pub fn cpu_for(kind: PoolKind, memory: &str) -> Option<(String, String)> {
@@ -389,6 +458,15 @@ pub struct Defaults {
     pub min_cpu_millis: u64,
     pub tiers: Vec<TierDefaults>,
     pub masters: MasterDefaults,
+    pub dashboards: DashboardDefaults,
+}
+
+/// Dashboards' row of `GET /api/tier_defaults`: the CPU a new deployment's
+/// Dashboards gets, and its floor.
+#[derive(Debug, Serialize)]
+pub struct DashboardDefaults {
+    pub cpu: &'static str,
+    pub min_cpu_millis: u64,
 }
 
 pub fn defaults() -> Defaults {
@@ -412,6 +490,10 @@ pub fn defaults() -> Defaults {
             memory: MASTER_MEMORY,
             disk: MASTER_DISK,
             gb_per_vcpu: gb_per_vcpu(PoolKind::Masters),
+        },
+        dashboards: DashboardDefaults {
+            cpu: DASHBOARDS_CPU,
+            min_cpu_millis: DASHBOARDS_MIN_CPU_MILLIS,
         },
     }
 }
@@ -608,5 +690,49 @@ mod tests {
         assert!(e.contains('3'), "{e}");
         let e = hot_save_check(3, "1Gi", "33Gi").unwrap_err();
         assert!(e.contains("1:32"), "{e}");
+    }
+
+    #[test]
+    fn a_cpu_override_doubles_the_limit_and_keeps_the_floors() {
+        let hot = CpuPool::Pool(PoolKind::Hot);
+        assert_eq!(cpu_override(hot, "1"), Ok(("1".into(), "2".into())));
+        assert_eq!(
+            cpu_override(hot, "750m"),
+            Ok(("750m".into(), "1500m".into()))
+        );
+        assert!(cpu_override(hot, "400m").unwrap_err().contains("500m"));
+        assert_eq!(
+            cpu_override(CpuPool::Dashboards, "100m"),
+            Ok(("100m".into(), "200m".into()))
+        );
+        assert!(cpu_override(CpuPool::Dashboards, "50m")
+            .unwrap_err()
+            .contains("100m"));
+        assert!(cpu_override(hot, "abc").is_err());
+    }
+
+    #[test]
+    fn the_cpu_map_names_pools_and_dashboards_only() {
+        let m = |kv: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            kv.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let got = parse_cpu(&m(&[("nodes", "2"), ("dashboards", "250m"), ("warm", " ")])).unwrap();
+        assert_eq!(
+            got.get(&CpuPool::Pool(PoolKind::Hot)),
+            Some(&("2".into(), "4".into()))
+        );
+        assert_eq!(
+            got.get(&CpuPool::Dashboards),
+            Some(&("250m".into(), "500m".into()))
+        );
+        assert_eq!(got.len(), 2, "a blank value names nothing");
+        assert!(parse_cpu(&m(&[("hot", "1")]))
+            .unwrap_err()
+            .contains("\"hot\""));
+        assert!(parse_cpu(&m(&[("masters", "100m")]))
+            .unwrap_err()
+            .starts_with("masters: "));
     }
 }

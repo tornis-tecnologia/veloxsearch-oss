@@ -600,6 +600,15 @@ pub struct ResUse {
     pub requested: Option<u64>,
 }
 
+/// What one server has free for a new pod: allocatable less what its pods
+/// request less the system's margin ([`crate::capacity::server_rooms`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerRoom {
+    pub name: String,
+    pub cpu_millis: u64,
+    pub mem_bytes: u64,
+}
+
 /// One K3S node's capacity & health. `host_disk`/`storage` are `None` when the
 /// kubelet Summary API / Longhorn are unavailable (panel shows "n/d").
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -656,6 +665,13 @@ pub struct ClusterCapacity {
     /// ([`crate::capacity::servers`]); the wizard offers zones only from 2.
     #[serde(default)]
     pub servers: u32,
+    /// What each of those servers has free for a new pod, after the margin
+    /// kept for the system ([`crate::capacity::server_rooms`]): what the
+    /// wizard and Config tab fit a request into (ADR-077 amendment 3).
+    /// `None` when what the pods request could not be read: the servers
+    /// would look empty, so the forms show no room and run no fit.
+    #[serde(default)]
+    pub rooms: Option<Vec<ServerRoom>>,
 }
 
 /// Cluster conformity per ADR-014: which prerequisites are present/serving.
@@ -877,6 +893,13 @@ mod server {
         /// the CR's hot pool on every save, so a save cannot move it.
         #[serde(default)]
         pub zones: Option<u32>,
+        /// A CPU request per pool (ADR-077 amendment 3), keyed by component
+        /// (`nodes`, `warm`, `cold`, `masters`, …) or `dashboards`; the limit
+        /// is twice it. Create and save alike: a save changes the CPU of the
+        /// pools named here and nothing else. `None` = every pool keeps its
+        /// suggested (create) or current (save) CPU.
+        #[serde(default)]
+        pub cpu: Option<std::collections::BTreeMap<String, String>>,
     }
 
     /// The wizard's data tiers: hot, the warm and/or cold it adds, and the
@@ -1328,6 +1351,13 @@ mod server {
         }
     }
 
+    /// The request's `cpu` map, checked (floors, unknown keys → 400).
+    fn cpu_of_request(
+        cpu: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Result<crate::tiers::CpuMap, ApiError> {
+        crate::tiers::parse_cpu(&cpu.unwrap_or_default()).map_err(ApiError::bad_request)
+    }
+
     /// The part of [`zones_check`] that needs no cluster call: `Ok(true)` =
     /// an admin asks for 2 or 3 zones, so the servers must be counted. A
     /// tenant is refused here, before the cluster-wide node listing — a
@@ -1511,6 +1541,9 @@ mod server {
             tiers: None,
             // Set by the create handler only (ADR-077 amendment 2).
             zones: 1,
+            // Set by both handlers from the request's `cpu` map (amendment 3).
+            cpu: crate::tiers::CpuMap::new(),
+            fit: false,
         })
     }
 
@@ -1968,6 +2001,16 @@ mod server {
         }
     }
 
+    /// An apply's error as the API answers it: the fit's refusal (the pods
+    /// do not fit the servers' free room, ADR-077 amendment 3) is a 400 with
+    /// its own text; anything else is the K8s layer's 500.
+    fn apply_error(e: anyhow::Error) -> ApiError {
+        match e.downcast_ref::<crate::capacity::FitError>() {
+            Some(fit) => ApiError::bad_request(fit.to_string()),
+            None => ApiError::internal(e),
+        }
+    }
+
     /// #139: a create is whole or gone — never "error" AND "created". When
     /// `create` fails part-way (the CR is in, a route is not), `roll_back`
     /// removes what it wrote before the error is answered, so a retry cannot
@@ -1985,9 +2028,14 @@ mod server {
             return Ok(());
         };
         match roll_back().await {
-            Ok(()) => Err(ApiError::internal(format!(
-                "{e:#} — the deployment was rolled back; nothing was created"
-            ))),
+            Ok(()) => match e.downcast_ref::<crate::capacity::FitError>() {
+                Some(fit) => Err(ApiError::bad_request(format!(
+                    "{fit} — nothing was created"
+                ))),
+                None => Err(ApiError::internal(format!(
+                    "{e:#} — the deployment was rolled back; nothing was created"
+                ))),
+            },
             Err(r) => {
                 tracing::error!("rolling back a failed create: {r:#}");
                 Err(ApiError::internal(format!(
@@ -2037,6 +2085,10 @@ mod server {
         let zones =
             zones_check(req.zones, servers, scope.is_admin()).map_err(ApiError::bad_request)?;
         ov.zones = zones;
+        // ADR-077 amendment 3: a CPU per pool, checked before anything exists.
+        ov.cpu = cpu_of_request(req.cpu.clone())?;
+        // The fit is an admin's (a tenant never sees the servers, ADR-044).
+        ov.fit = scope.is_admin();
         // ADR-077 amendment 1: data tiers, checked before anything exists. The
         // lifecycle's total is the retention, so a different retention in the
         // same request is a contradiction, not a choice.
@@ -2153,6 +2205,11 @@ mod server {
         if purpose == "search" {
             ov.monitors.clear();
         }
+        // ADR-077 amendment 3: the CPU of the pools the form changed, and
+        // only those; every other pool keeps its CPU as read.
+        ov.cpu = cpu_of_request(req.cpu.clone())?;
+        // The fit is an admin's (a tenant never sees the servers, ADR-044).
+        ov.fit = scope.is_admin();
         // ADR-062: a save keeps the deployment's retention — except when it
         // changes the purpose, whose default is what the user just picked.
         let before = crate::k8s::retention_of(&dep)
@@ -2170,7 +2227,7 @@ mod server {
         refuse_unroutable_access().await?;
         crate::k8s::create_cluster(&dep, &req.size, &purpose, ov)
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(apply_error)?;
         // Re-apply the purpose profile (idempotent). A save can change purpose
         // on a live deployment: retention windows move, and switching TO search
         // must honor "no agents" by removing any that are running (data kept).
@@ -4154,6 +4211,44 @@ mod server {
                 .unwrap_err()
                 .contains("administrator"));
             assert_eq!(zones_check(Some(1), 3, false), Ok(1));
+        }
+
+        /// A create or save whose pods do not fit is the caller's to change:
+        /// a 400 with the fit's text, not a 500 (ADR-077 amendment 3).
+        #[test]
+        fn a_fit_refusal_is_a_400() {
+            let fit = crate::capacity::FitError {
+                pool: "warm".into(),
+                pods: 2,
+                cpu_millis: 4000,
+                mem_bytes: 1 << 30,
+                max_cpu_millis: 3000,
+                max_mem_bytes: 1 << 30,
+                spread: false,
+            };
+            let e = apply_error(anyhow::Error::new(fit).context("applying"));
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+            assert!(
+                e.message.starts_with("warm: not enough free CPU"),
+                "{}",
+                e.message
+            );
+            let other = apply_error(anyhow::anyhow!("boom"));
+            assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        #[test]
+        fn cluster_req_reads_a_cpu_map() {
+            let base = serde_json::json!({
+                "name": "x", "size": "small", "purpose": "observability",
+                "nodes": "", "memory": "", "disk": "", "config": "",
+            });
+            let mut with = base.clone();
+            with["cpu"] = serde_json::json!({ "nodes": "2" });
+            let req: ClusterReq = serde_json::from_value(with).unwrap();
+            assert_eq!(req.cpu.unwrap()["nodes"], "2");
+            let req: ClusterReq = serde_json::from_value(base).unwrap();
+            assert!(req.cpu.is_none());
         }
 
         /// A tenant, a zero or more than 3 is refused before the servers are

@@ -28,6 +28,7 @@ import {
   HotCard, TierCard, MastersLine, LifecycleLine, ZoneChoice, TIER_DEFAULTS_FALLBACK, CUSTOM,
   initialTiers, isTiered, hasMasters, tierErrors, tierNodes, tierTotals, tierDaysTotal,
   tiersPayload, tierLines, lifecycleWalk, zonesOffered, defaultZones, perZoneDefault, resolveTiers,
+  DashboardsLine, cpuPayload, lineCpuErrors, hotCpuSuggestion, fitPods, wizardPods, fitErrors, RoomLine,
 } from "./views_create_tiers.jsx";
 
 const PURPOSES = ["observability", "security", "search"];
@@ -107,7 +108,10 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const [hotNodes, setHotNodes] = useState(null);
   // null = the default for the servers counted (3 zones from 3 servers).
   const [zoneChoice, setZoneChoice] = useState(null);
+  // CPU per pool (ADR-077 amendment 3): "" = the suggestion.
   const [hotCpu, setHotCpu] = useState("");
+  const [mastersCpu, setMastersCpu] = useState("");
+  const [dashCpu, setDashCpu] = useState("");
   const [tierDefaults, setTierDefaults] = useState(TIER_DEFAULTS_FALLBACK);
   const [tiers, setTiers] = useState(() => initialTiers(TIER_DEFAULTS_FALLBACK));
 
@@ -138,7 +142,9 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   useEffect(() => {
     let live = true;
     API.tierDefaults()
-      .then((d) => { if (live && d && Array.isArray(d.tiers) && d.tiers.length === 3) setTierDefaults(d); })
+      // Over the fallback: a server older than a field (Dashboards' CPU,
+      // ADR-077 am. 3) still leaves the form a value for it.
+      .then((d) => { if (live && d && Array.isArray(d.tiers) && d.tiers.length === 3) setTierDefaults({ ...TIER_DEFAULTS_FALLBACK, ...d }); })
       .catch(() => {});
     return () => { live = false; };
   }, []);
@@ -206,16 +212,16 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const hot = {
     size: advanced ? CUSTOM : size, preset: size, nodes: hotNodes ?? perZoneDefault(hotMin, zones),
     memory: advanced ? customMem : sz.mem, disk: advanced ? customDisk : sz.disk,
-    // The CPU field lives in Custom only: a preset never carries one, so a
-    // value typed there and left behind can neither be sent nor block Next.
-    cpu: advanced ? hotCpu : "", extra, heap: customHeap || sz.heap,
+    // The CPU field is always open (ADR-077 amendment 3): what is typed is
+    // seen, so it stays across a size change and is checked.
+    cpu: hotCpu, extra, heap: customHeap || sz.heap,
   };
   const onHot = (patch) => {
     if ("size" in patch) {
       if (patch.size === CUSTOM) {
         if (!customMem) { setCustomMem(sz.mem); setCustomDisk(sz.disk); }
         setAdvanced(true);
-      } else { setSize(patch.size); setAdvanced(false); setHotCpu(""); }
+      } else { setSize(patch.size); setAdvanced(false); }
     }
     if ("nodes" in patch) setHotNodes(patch.nodes);
     if ("memory" in patch) setCustomMem(patch.memory);
@@ -228,9 +234,20 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
   const tiered = purpose !== "search" && isTiered(tiers);
   const resolved = resolveTiers(tiers, zones, tierDefaults);
   const active = tiered ? resolved : { ...resolved, warm: null, cold: null };
-  const tierErr = tierErrors(active, hot, tierDefaults, t, zones);
-  const tiersInvalid = Object.keys(tierErr).length > 0;
   const masters = hasMasters(active, hot, tierDefaults, zones);
+  // The fit (ADR-077 amendment 3): every pod the deployment starts must fit
+  // what the servers have free, less the system's 10% — admin only, like the
+  // capacity (a tenant gets none, and the server is the stop for it).
+  const rooms = capacity && Array.isArray(capacity.rooms) ? capacity.rooms : null;
+  const fit = rooms ? fitPods(rooms, wizardPods({
+    hot, tiers: active, tiered, showMasters: masters, masters: mastersCpu, dashboards: dashCpu, defaults: tierDefaults, zones,
+  })) : null;
+  const tierErr = {
+    ...tierErrors(active, hot, tierDefaults, t, zones),
+    ...lineCpuErrors({ masters: mastersCpu, dashboards: dashCpu, showMasters: masters, defaults: tierDefaults, t }),
+    ...fitErrors(fit, t, lang),
+  };
+  const tiersInvalid = Object.keys(tierErr).length > 0;
   const retDays = purpose === "search" ? null
     : tiered ? tierDaysTotal(tiers)
     : (retTrim && !retErr ? +retTrim : effDefault);
@@ -278,6 +295,12 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
         tiers: tiered ? tiersPayload(resolved, hot) : null,
         // Only when the choice was offered: a one-server create sends today's body.
         zones: offered ? zones : null,
+        // ADR-077 amendment 3: only the CPUs typed. Untiered Custom sends its
+        // memory-derived suggestion too — the server would keep the preset's.
+        cpu: cpuPayload({
+          hot: hotCpu.trim() || (!tiered && advanced ? hotCpuSuggestion(hot, false, tierDefaults) : ""),
+          tiers: active, masters: mastersCpu, dashboards: dashCpu, showMasters: masters,
+        }),
       });
     } catch (e) {
       submitted.current = false;
@@ -404,6 +427,7 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
               {offered > 0 && (
                 <ZoneChoice offered={offered} servers={capacity.servers} zones={zones} onZones={setZoneChoice} lang={lang} />
               )}
+              {rooms && <RoomLine rooms={rooms} lang={lang} />}
               <div className="tier-cards">
                 <HotCard hot={hot} onHot={onHot} presets={sizes} fit={fitFor(size)} tiers={tiers} onTiers={setTiers}
                   tiered={tiered} zones={zones} defaults={tierDefaults} errors={tierErr} lang={lang} />
@@ -411,7 +435,8 @@ function CreateView({ lang, hostNodes = [], capacity = null, onCreate, onCancel 
                   <TierCard key={tier} tier={tier} tiers={tiers} onChange={setTiers} zones={zones} defaults={tierDefaults} errors={tierErr} lang={lang} />
                 ))}
               </div>
-              {masters && <MastersLine defaults={tierDefaults} lang={lang} />}
+              {masters && <MastersLine defaults={tierDefaults} cpu={mastersCpu} onCpu={setMastersCpu} errors={tierErr} lang={lang} />}
+              <DashboardsLine defaults={tierDefaults} cpu={dashCpu} onCpu={setDashCpu} errors={tierErr} lang={lang} />
               {tiered && <LifecycleLine tiers={tiers} errors={tierErr} lang={lang} />}
               {/* The risks of THIS choice, where the choice is made. */}
               <div style={{ marginTop: 18 }}>

@@ -210,3 +210,49 @@ no data and, from 3 servers, stops nothing.
    the zones of a live deployment is day-2 work (#293/#294); a later save that
    changes the hot node count need not be a multiple of the zones — the spread
    still holds.
+
+## Amendment 3 — CPU per pool (issue to be opened with the PR)
+
+Every pool's CPU is the operator's to choose, at create and on a live
+deployment: the console suggests a value and leaves the field open.
+
+1. **One number per pool: the CPU request; the limit is twice it.** The rule
+   the tiers already used (amendment 1), now the only one. Rejected: a
+   request and a limit field (twice the inputs, and pairs to refuse), and
+   request = limit (Guaranteed CPU like memory — pods lose today's burst and
+   the cluster packs fewer).
+2. **One map, `ClusterReq.cpu`**, keyed by pool component (`nodes`, `warm`,
+   `cold`, `masters`, …) or `dashboards`, carries the CPU through the same
+   apply as everything else (`nodePools` is atomic). Create and save alike.
+   Checked in pure code (`tiers::parse_cpu`): unknown key → 400; floors 500m
+   for an OpenSearch pool, 100m for Dashboards. A known pool the deployment
+   does not have is refused by `Topology::with_cpu` (a save before anything
+   is written; a create through its rollback).
+   **The fit** (the person's call, 2026-12-29: "check the total, what is
+   allocated and what is free, keep a safe margin for the OS"). For an admin,
+   the pods the apply starts must fit what the servers have free, CPU and
+   memory together (`capacity::fit`), or the request is refused with a 400
+   naming the pool, before the CR moves. A server's free room
+   (`capacity::server_rooms`) is its allocatable, less what every pod on it
+   requests, less a margin for what the scheduler does not see — on k3s
+   allocatable ≈ capacity, and the k3s server, kubelet and containerd are not
+   pods: **10%, at least 500m of CPU and 2Gi of memory**. Only servers a
+   deployment can use count (Ready, schedulable, a Longhorn disk under
+   Longhorn). The pods (`Topology::demand`): every replica of every pool on a
+   create, plus one Dashboards pod; on a save, only the pools whose CPU,
+   memory or replicas change, which give their running pods' requests back
+   to the servers they run on (the operator deletes a pod before recreating
+   it), and Dashboards when its CPU changes (its Deployment surges, so
+   nothing is given back). Placement is best fit, largest first — packing,
+   so a set that fits is not refused for its order. A tenant is never
+   checked against the cluster's servers (ADR-044, as in amendment 2); when
+   the servers cannot be listed the fit is skipped, not the request failed.
+   Not modelled: zones' hard spread, anti-affinity, a tenant's quota.
+3. **Suggestions**: a hot size preset keeps its own CPU when untiered
+   (small 500m, medium/large 1 — an untouched create is byte-identical);
+   hot Custom, tiered hot, warm, cold and masters follow memory
+   (`tiers::cpu_for`); Dashboards 250m (limit 500m, the limit it always had).
+   A blank field sends nothing.
+4. **Dashboards' CPU is carried.** An existing CR keeps the CPU its
+   `spec.dashboards` carries (the `200m`/`500m` every earlier version wrote);
+   only a new deployment gets the 250m default, and only a named CPU moves it.

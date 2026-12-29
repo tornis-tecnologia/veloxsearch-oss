@@ -218,7 +218,7 @@ function App() {
   // ── API-backed handlers ────────────────────────────────────────
   // Toast AND rethrow (same contract as toggleOtelStack): the wizard keeps its
   // submit button disabled until this settles and must re-arm it on failure.
-  async function createCluster({ name, purpose, size, nodes, sources, extra, memory, disk, version, snapshot, retentionDays, tiers, zones }) {
+  async function createCluster({ name, purpose, size, nodes, sources, extra, memory, disk, version, snapshot, retentionDays, tiers, zones, cpu }) {
     const monitors = Object.keys(sources || {}).filter(k => sources[k]).join(",");
     try {
       // Heads-up signal (ADR-031): a node-local/absent default means this create
@@ -242,6 +242,8 @@ function App() {
         tiers: tiers || null,
         // ADR-077 am. 2: servers to spread over (create-only); null = one.
         zones: zones || null,
+        // ADR-077 am. 3: a CPU per pool typed in the wizard; null = suggested.
+        cpu: cpu || null,
       });
       showToast(installedLonghorn ? tr.storage_installed_toast : tr.created_h);
       go({ name: "deployment", id: finalName, tab: "overview" });

@@ -942,6 +942,15 @@ pub struct CreateOverrides {
     /// amendment 2), already checked by `api::zones_check`; 0 or 1 = none. A
     /// save's value is ignored: the CR's own spread says how many it has.
     pub zones: u32,
+    /// The CPU of the pools (and Dashboards) the request names (ADR-077
+    /// amendment 3), already checked by `tiers::parse_cpu`. Create and save
+    /// alike; a pool not named keeps its suggested (create) or read (save) CPU.
+    pub cpu: crate::tiers::CpuMap,
+    /// Whether the pods this apply starts must fit what the servers have
+    /// free (ADR-077 amendment 3, the fit): an admin's request. The servers
+    /// are listed only when the apply starts pods; a listing that fails
+    /// skips the fit with a warning. A tenant is never checked (ADR-044).
+    pub fit: bool,
 }
 
 /// The zones an apply renders for: a new deployment's request, or what an
@@ -1066,6 +1075,12 @@ pub async fn create_cluster(
         .transpose()
         .context("reading the deployment's node pools")?
         .flatten();
+    // A save naming the CPU of a pool this deployment does not have is
+    // refused here, before anything is written (ADR-077 amendment 3). A
+    // create learns its pools only below; its rollback covers that refusal.
+    if let Some(t) = &existing_topology {
+        t.clone().with_cpu(&ov.cpu)?;
+    }
     // Storage-ready gate (#14, ADR-031/043, flexible per ADR-061): the node
     // pool below claims a PVC, so never provision without usable storage. On
     // a cluster whose default SC is usable (Longhorn, foreign CSI, or
@@ -1242,6 +1257,7 @@ pub async fn create_cluster(
     // and restating it would restart every hot node on a no-change save.
     // A memory change re-derives it from the new memory instead.
     let keep_cpu = carried(crate::tiers::ANNOTATION).is_some();
+    let before = existing_topology.clone();
     let topology = match (existing_topology, &new_tiers) {
         (Some(t), _) => {
             let tier_cpu = keep_cpu
@@ -1263,10 +1279,56 @@ pub async fn create_cluster(
                 .with_zones(zones, name)
         }
     };
+    // ADR-077 amendment 3: the CPU the request names wins over the tier's or
+    // the preset's — applied last, so it also overrides `TierReq.cpu`.
+    let topology = topology.with_cpu(&ov.cpu)?;
+    let (dash_cpu, dash_cpu_limit) =
+        dashboards_cpu_for_apply(existing.as_ref().map(|o| &o.data), &ov.cpu);
+    // The fit (ADR-077 amendment 3): the pods this apply starts must fit
+    // what the servers have free, less the system's margin — refused here,
+    // before the CR moves, rather than left Pending mid-roll. An admin's
+    // only (`ov.fit`); a save gives back what the pools it rolls hold.
+    if ov.fit {
+        let (mut pods, back) = topology.demand(before.as_ref(), zones > 1);
+        let dash_before = existing
+            .as_ref()
+            .map(|o| dashboards_cpu_of(&o.data).map_or_else(|| dash_cpu.clone(), |c| c.0));
+        pods.extend(dashboards_demand(
+            &dash_cpu,
+            dash_before.as_deref(),
+            // A new deployment's Dashboards is held at 0 until first boot
+            // and then started: its pod is counted now.
+            if existing.is_none() {
+                1
+            } else {
+                u32::try_from(dashboards_replicas).unwrap_or(1)
+            },
+        ));
+        if !pods.is_empty() {
+            let rooms = crate::capacity::cluster_rooms().await;
+            let given = if back.is_empty() {
+                Ok(BTreeMap::new())
+            } else {
+                own_requests(&client, dep, &back).await
+            };
+            match (rooms, given) {
+                (Ok(rooms), Ok(given)) => {
+                    crate::capacity::fit(&crate::capacity::with_give_back(&rooms, &given), &pods)?
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::warn!("fit skipped for {name}: {e:#}")
+                }
+            }
+        }
+    }
     let mut spec = cluster_spec(
         name,
         general,
-        dashboards_spec(&dash_version, dashboards_replicas),
+        dashboards_spec(
+            &dash_version,
+            dashboards_replicas,
+            (&dash_cpu, &dash_cpu_limit),
+        ),
         topology.render(&node_persistence(longhorn_sc)),
     );
     carry_restart_stamps(&mut spec, existing.as_ref().map(|o| &o.data));
@@ -5398,16 +5460,97 @@ const HOLD_WATCH_POLLS: u32 = 90;
 
 /// `spec.dashboards` as `create_cluster` applies it. Pure, so the rendering
 /// is testable without a cluster.
-fn dashboards_spec(version: &str, replicas: i64) -> serde_json::Value {
+fn dashboards_spec(version: &str, replicas: i64, cpu: (&str, &str)) -> serde_json::Value {
     serde_json::json!({
         "enable": true,
         "version": version,
         "replicas": replicas,
         "resources": {
-            "requests": { "memory": "512Mi", "cpu": "200m" },
-            "limits": { "memory": "1Gi", "cpu": "500m" }
+            "requests": { "memory": "512Mi", "cpu": cpu.0 },
+            "limits": { "memory": "1Gi", "cpu": cpu.1 }
         }
     })
+}
+
+/// `spec.dashboards`' CPU `(request, limit)` as stored, when both are there.
+fn dashboards_cpu_of(data: &serde_json::Value) -> Option<(String, String)> {
+    let at = |side: &str| {
+        data.pointer(&format!("/spec/dashboards/resources/{side}/cpu"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    };
+    Some((at("requests")?, at("limits")?))
+}
+
+/// Dashboards' memory request, as [`dashboards_spec`] renders it.
+const DASHBOARDS_MEM_REQUEST: &str = "512Mi";
+
+/// Dashboards' pods for the fit (ADR-077 amendment 3): all of them on a
+/// create (`before` = `None`), and again when its CPU request changes — its
+/// Deployment surges a new pod before the old one goes, so nothing is given
+/// back; none when the CPU stays.
+fn dashboards_demand(
+    cpu: &str,
+    before: Option<&str>,
+    replicas: u32,
+) -> Vec<crate::capacity::PodDemand> {
+    let millis = |q: &str| crate::tiers::parse_cpu_millis(q).unwrap_or(0);
+    if before.is_some_and(|b| millis(b) == millis(cpu)) {
+        return Vec::new();
+    }
+    (0..replicas)
+        .map(|_| crate::capacity::PodDemand {
+            pool: "dashboards".into(),
+            cpu_millis: millis(cpu),
+            mem_bytes: crate::capacity::parse_qty_bytes(DASHBOARDS_MEM_REQUEST),
+            spread: false,
+        })
+        .collect()
+}
+
+/// What the running pods of `kinds` request, by the server they run on: a
+/// save's give-back to the fit ([`crate::capacity::with_give_back`]).
+async fn own_requests(
+    client: &Client,
+    dep: &Deployment,
+    kinds: &[crate::topology::PoolKind],
+) -> Result<BTreeMap<String, (u64, u64)>> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), dep.namespace());
+    let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for pod in pods.list(&ListParams::default()).await? {
+        let name = pod.metadata.name.clone().unwrap_or_default();
+        let Some(kind) = crate::topology::pool_of_pod(dep.name(), &name) else {
+            continue;
+        };
+        let Some(spec) = pod.spec.as_ref().filter(|_| kinds.contains(&kind)) else {
+            continue;
+        };
+        let Some(node) = spec.node_name.clone() else {
+            continue;
+        };
+        let (cpu, mem) = crate::capacity::pod_request(spec);
+        let e = out.entry(node).or_default();
+        e.0 += cpu;
+        e.1 += mem;
+    }
+    Ok(out)
+}
+
+/// The Dashboards CPU an apply writes (ADR-077 amendment 3): the one the
+/// request names, else what the CR carries — a save never moves it — else,
+/// on a CR written before Dashboards had any, the `200m`/`500m` every
+/// earlier version wrote, and on a new deployment [`crate::tiers::DASHBOARDS_CPU`].
+fn dashboards_cpu_for_apply(
+    existing: Option<&serde_json::Value>,
+    cpu: &crate::tiers::CpuMap,
+) -> (String, String) {
+    if let Some(named) = cpu.get(&crate::tiers::CpuPool::Dashboards) {
+        return named.clone();
+    }
+    match existing {
+        Some(cr) => dashboards_cpu_of(cr).unwrap_or_else(|| ("200m".into(), "500m".into())),
+        None => (crate::tiers::DASHBOARDS_CPU.into(), "500m".into()),
+    }
 }
 
 /// `spec.dashboards.replicas` as stored. Absent reads as the CRD default
@@ -8340,7 +8483,7 @@ mod tests {
         let spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1),
+            dashboards_spec("3.0.0", 1, ("200m", "500m")),
             topology.render(&node_persistence(true)),
         );
         let pools = spec["nodePools"].as_array().unwrap();
@@ -8368,7 +8511,7 @@ mod tests {
         let mut spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1),
+            dashboards_spec("3.0.0", 1, ("200m", "500m")),
             vec![ml, hot],
         );
         carry_restart_stamps(&mut spec, Some(&cr));
@@ -8403,7 +8546,7 @@ mod tests {
         let mut spec = cluster_spec(
             "prod",
             serde_json::json!({ "version": "3.0.0" }),
-            dashboards_spec("3.0.0", 1),
+            dashboards_spec("3.0.0", 1, ("200m", "500m")),
             topology.render(&node_persistence(true)),
         );
         carry_restart_stamps(&mut spec, Some(&cr));
@@ -8624,14 +8767,14 @@ mod tests {
 
     #[test]
     fn a_held_dashboards_spec_renders_zero_replicas() {
-        let held = dashboards_spec("3.3.0", 0);
+        let held = dashboards_spec("3.3.0", 0, ("200m", "500m"));
         assert_eq!(held["replicas"], 0);
         assert_eq!(
             held["enable"], true,
             "held is not disabled: the Deployment must exist"
         );
         assert_eq!(held["version"], "3.3.0");
-        assert_eq!(dashboards_spec("3.3.0", 1)["replicas"], 1);
+        assert_eq!(dashboards_spec("3.3.0", 1, ("200m", "500m"))["replicas"], 1);
     }
 
     /// What the API server stores after the operator's first full update of a
@@ -8650,7 +8793,7 @@ mod tests {
 
     #[test]
     fn a_hold_the_operator_rewrote_to_one_is_enforced_again() {
-        let sent = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 0) } });
+        let sent = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 0, ("200m", "500m")) } });
         assert_eq!(dashboards_replicas_of(&sent), 0);
         let stored = operator_first_write(&sent);
         // the stored CR is NOT what we sent — the premise the first cut missed
@@ -8666,7 +8809,7 @@ mod tests {
             HoldStep::Nothing
         );
         // a nonzero replicas survives the same round trip untouched
-        let running = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1) } });
+        let running = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")) } });
         assert_eq!(dashboards_replicas_of(&operator_first_write(&running)), 1);
         // absent reads as the CRD default, as the API server would store it
         assert_eq!(dashboards_replicas_of(&serde_json::json!({})), 1);
@@ -8742,7 +8885,7 @@ mod tests {
         // Operator 3.0.x has no probe or strategy field under
         // spec.dashboards; an unknown field would be pruned by the API server
         // and read as a fix that is not there.
-        let spec = dashboards_spec("3.3.0", 0);
+        let spec = dashboards_spec("3.3.0", 0, ("200m", "500m"));
         let keys: Vec<&str> = spec
             .as_object()
             .unwrap()
@@ -10489,7 +10632,7 @@ mod tests {
             let spec = cluster_spec(
                 "prod",
                 general,
-                dashboards_spec(&dash, dash_replicas),
+                dashboards_spec(&dash, dash_replicas, ("200m", "500m")),
                 legacy_pools(3, "10Gi", "2Gi", "500m", "1"),
             );
             assert_eq!(spec["confMgmt"]["smartScaler"], true, "{spec}");
@@ -10569,7 +10712,7 @@ mod tests {
     fn cr_restart(stamp: Option<&str>) -> serde_json::Value {
         let mut cr = serde_json::json!({ "spec": {
             "nodePools": legacy_pools(3, "30Gi", "4Gi", "500m", "2"),
-            "dashboards": dashboards_spec("2.19.1", 1),
+            "dashboards": dashboards_spec("2.19.1", 1, ("200m", "500m")),
         }});
         if let Some(s) = stamp {
             cr["spec"]["nodePools"][0]["annotations"] =
@@ -10653,7 +10796,7 @@ mod tests {
             cluster_spec(
                 "c",
                 serde_json::json!({ "version": "2.19.1" }),
-                dashboards_spec("2.19.1", 1),
+                dashboards_spec("2.19.1", 1, ("200m", "500m")),
                 legacy_pools(3, "30Gi", "4Gi", "500m", "2"),
             )
         };
@@ -11182,7 +11325,7 @@ mod tests {
         let spec = cluster_spec(
             name,
             general,
-            dashboards_spec(&versions_of(None).1, 0),
+            dashboards_spec(&versions_of(None).1, 0, ("200m", "500m")),
             topology.render(&node_persistence(false)),
         );
         let list = serde_json::json!({
@@ -11275,5 +11418,53 @@ mod tests {
             retention_from(&labels, &annotations).tiers.as_deref(),
             Some("hot=3d,warm=7d,cold=14d")
         );
+    }
+
+    /// Dashboards adds to the fit only when it starts new pods: on a create,
+    /// or when its CPU changes (its Deployment surges a new pod before the
+    /// old one goes, so nothing is given back).
+    #[test]
+    fn dashboards_demands_only_when_its_cpu_changes() {
+        let d = dashboards_demand("300m", Some("250m"), 1);
+        assert_eq!(d.len(), 1);
+        assert_eq!(
+            (d[0].pool.as_str(), d[0].cpu_millis, d[0].mem_bytes),
+            ("dashboards", 300, 512 << 20)
+        );
+        assert!(dashboards_demand("250m", Some("250m"), 1).is_empty());
+        assert_eq!(dashboards_demand("250m", None, 2).len(), 2);
+    }
+
+    #[test]
+    fn dashboards_cpu_is_carried_unless_named() {
+        use crate::tiers::{CpuMap, CpuPool};
+        let none = CpuMap::new();
+        assert_eq!(
+            dashboards_cpu_for_apply(None, &none),
+            ("250m".to_string(), "500m".to_string())
+        );
+        let legacy = serde_json::json!({ "spec": { "dashboards": dashboards_spec("3.3.0", 1, ("200m", "500m")) } });
+        assert_eq!(
+            dashboards_cpu_for_apply(Some(&legacy), &none),
+            ("200m".to_string(), "500m".to_string())
+        );
+        let bare = serde_json::json!({ "spec": { "dashboards": { "enable": true } } });
+        assert_eq!(
+            dashboards_cpu_for_apply(Some(&bare), &none),
+            ("200m".to_string(), "500m".to_string())
+        );
+        let named: CpuMap = [(
+            CpuPool::Dashboards,
+            ("300m".to_string(), "600m".to_string()),
+        )]
+        .into();
+        assert_eq!(
+            dashboards_cpu_for_apply(Some(&legacy), &named),
+            ("300m".to_string(), "600m".to_string())
+        );
+        let spec = dashboards_spec("3.3.0", 1, ("300m", "600m"));
+        assert_eq!(spec["resources"]["requests"]["cpu"], "300m");
+        assert_eq!(spec["resources"]["limits"]["cpu"], "600m");
+        assert_eq!(spec["resources"]["requests"]["memory"], "512Mi");
     }
 }

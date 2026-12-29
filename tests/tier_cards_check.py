@@ -51,6 +51,11 @@ failures = []
 # The server count `cluster_capacity` answers with; every check sets its own
 # (the dev cluster has one server, so 1 keeps the tier checks on today's path).
 servers = {"n": 1}
+# What every server has free (`cluster_capacity.rooms`, ADR-077 amendment 3);
+# a check that needs other rooms sets its own and puts these back.
+GI = 1 << 30
+ROOMS = [{"name": f"s{i}", "cpu_millis": 8000, "mem_bytes": 64 * GI} for i in range(3)]
+rooms = {"v": ROOMS}
 
 
 def fail(name, msg):
@@ -172,22 +177,146 @@ def warm_ladder(page):
     ok("warm_ladder")
 
 
-def stale_hot_cpu(page):
-    """A CPU typed in hot's Custom size must not ride along after a preset is
-    picked again (review finding)."""
+def hot_cpu_survives_preset(page):
+    """The CPU field is always open now (ADR-077 amendment 3): a CPU typed is
+    seen, so it is checked and it stays across a preset change."""
     open_wizard(page)
     next_step(page)
     tid(page, "tier-add-warm").click()
     tid(page, "tier-hot-size").select_option("custom")
     tid(page, "tier-hot-cpu").fill("100m")
+    if not tid(page, "wizard-next").is_disabled():
+        return fail("hot_cpu_survives_preset", "a CPU below the floor does not block Next")
+    tid(page, "tier-hot-cpu").fill("1")
     tid(page, "tier-hot-size").select_option("small")
-    if tid(page, "wizard-next").is_disabled():
-        return fail("stale_hot_cpu", "a hidden custom CPU still blocks Next")
     body = submit(page)
     hot = (body.get("tiers") or {}).get("hot") or {}
-    if hot.get("cpu") is not None:
-        return fail("stale_hot_cpu", f"hidden custom CPU sent: {hot.get('cpu')!r}")
-    ok("stale_hot_cpu")
+    if hot.get("cpu") is not None or (body.get("cpu") or {}).get("nodes") != "1":
+        return fail("hot_cpu_survives_preset", f"tiers.hot.cpu={hot.get('cpu')!r} cpu={body.get('cpu')!r}")
+    ok("hot_cpu_survives_preset")
+
+
+def cpu_hot_preset_open(page):
+    open_wizard(page)
+    next_step(page)
+    field = tid(page, "tier-hot-cpu")
+    if not field.is_visible():
+        return fail("cpu_hot_preset_open", "no CPU field on the small preset")
+    if field.get_attribute("placeholder") != "500m":
+        return fail("cpu_hot_preset_open", f"placeholder {field.get_attribute('placeholder')!r}")
+    body = submit(page)
+    if body.get("cpu") is not None:
+        return fail("cpu_hot_preset_open", f"an untouched create sent cpu={body.get('cpu')!r}")
+    ok("cpu_hot_preset_open")
+
+
+def cpu_payload_map(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-cpu").fill("2")
+    tid(page, "tier-add-warm").click()
+    tid(page, "tier-warm-cpu").fill("1")
+    tid(page, "cpu-dashboards").fill("300m")
+    body = submit(page)
+    hot = (body.get("tiers") or {}).get("hot") or {}
+    if body.get("cpu") != {"nodes": "2", "warm": "1", "dashboards": "300m"} or "cpu" in hot:
+        return fail("cpu_payload_map", f"cpu={body.get('cpu')!r} tiers.hot={hot!r}")
+    ok("cpu_payload_map")
+
+
+def cpu_comma_decimal(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-cpu").fill("1,5")
+    if tid(page, "wizard-next").is_disabled():
+        return fail("cpu_comma_decimal", "1,5 blocks Next")
+    body = submit(page)
+    if (body.get("cpu") or {}).get("nodes") != "1.5":
+        return fail("cpu_comma_decimal", f"cpu={body.get('cpu')!r}")
+    ok("cpu_comma_decimal")
+
+
+def cpu_floor(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-hot-cpu").fill("400m")
+    if not tid(page, "wizard-next").is_disabled():
+        return fail("cpu_floor", "400m does not block Next")
+    ok("cpu_floor")
+
+
+def fit_room_shown(page):
+    open_wizard(page)
+    next_step(page)
+    try:
+        tid(page, "fit-room").first.wait_for(timeout=15000)
+    except Exception:
+        return fail("fit_room_shown", "no free-room line")
+    text = tid(page, "fit-room").inner_text()
+    if "8" not in text or "10%" not in text:
+        return fail("fit_room_shown", f"room line {text!r}")
+    ok("fit_room_shown")
+
+
+def fit_blocks_on_cpu(page):
+    """The CPU in effect must fit what the servers have free (ADR-077
+    amendment 3): hot Custom at 48Gi suggests 12 vCPU, above any 8 vCPU room —
+    untiered (sent) and tiered (derived by the server) alike; 4 vCPU fits."""
+    for tiered in (False, True):
+        open_wizard(page)
+        next_step(page)
+        if tiered:
+            tid(page, "tier-add-warm").click()
+        tid(page, "tier-hot-size").select_option("custom")
+        page.fill("#create-mem", "48Gi")
+        page.fill("#create-disk", "100Gi")
+        try:
+            tid(page, "fit-err").first.wait_for(timeout=15000)
+        except Exception:
+            return fail("fit_blocks_on_cpu", f"tiered={tiered}: no fit error for a suggested 12 vCPU")
+        if not tid(page, "wizard-next").is_disabled():
+            return fail("fit_blocks_on_cpu", f"tiered={tiered}: 12 vCPU does not block Next")
+        tid(page, "tier-hot-cpu").fill("4")
+        page.wait_for_timeout(200)
+        if tid(page, "fit-err").count():
+            return fail("fit_blocks_on_cpu", f"tiered={tiered}: 4 vCPU still refused: {tid(page, 'fit-err').first.inner_text()!r}")
+    ok("fit_blocks_on_cpu")
+
+
+def fit_blocks_on_memory(page):
+    rooms["v"] = [{"name": f"s{i}", "cpu_millis": 32000, "mem_bytes": 4 * GI} for i in range(3)]
+    try:
+        open_wizard(page)
+        next_step(page)
+        tid(page, "tier-hot-size").select_option("custom")
+        page.fill("#create-mem", "6Gi")
+        page.fill("#create-disk", "100Gi")
+        try:
+            tid(page, "fit-err").first.wait_for(timeout=15000)
+        except Exception:
+            return fail("fit_blocks_on_memory", "no fit error for 6Gi pods on 4Gi rooms")
+        if not tid(page, "wizard-next").is_disabled():
+            return fail("fit_blocks_on_memory", "6Gi on 4Gi rooms does not block Next")
+        ok("fit_blocks_on_memory")
+    finally:
+        rooms["v"] = ROOMS
+
+
+def cpu_masters_dropped(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "tier-add-warm").click()
+    tid(page, "tier-warm-per-zone").fill("3")
+    if not tid(page, "cpu-masters").is_visible():
+        return fail("cpu_masters_dropped", "no masters CPU at 6 nodes")
+    tid(page, "cpu-masters").fill("1")
+    tid(page, "tier-remove-warm").click()
+    if tid(page, "tier-masters").count():
+        return fail("cpu_masters_dropped", "masters still shown at 3 nodes")
+    body = submit(page)
+    if "masters" in (body.get("cpu") or {}):
+        return fail("cpu_masters_dropped", f"cpu={body.get('cpu')!r}")
+    ok("cpu_masters_dropped")
 
 
 def tiered_preset_cpu_total(page):
@@ -230,6 +359,34 @@ def zones_three_servers(page):
     if body.get("zones") != 3 or body.get("nodes") != "1":
         return fail("zones_three_servers", f"zones={body.get('zones')!r} nodes={body.get('nodes')!r}")
     ok("zones_three_servers")
+
+
+def fit_spreads_zones(page):
+    """Zones spread a pool one per server (a hard hostname spread): with a
+    1.5 vCPU server among two of 4, 3 hot pods of 2 vCPU over 3 zones cannot
+    start, though two big servers could pack them (final review)."""
+    servers["n"] = 3
+    rooms["v"] = [{"name": "a", "cpu_millis": 1500, "mem_bytes": 64 * GI},
+                  {"name": "b", "cpu_millis": 4000, "mem_bytes": 64 * GI},
+                  {"name": "c", "cpu_millis": 4000, "mem_bytes": 64 * GI}]
+    try:
+        open_wizard(page)
+        next_step(page)
+        tid(page, "zones-3").wait_for()
+        tid(page, "tier-hot-cpu").fill("2")
+        try:
+            tid(page, "fit-err").first.wait_for(timeout=15000)
+        except Exception:
+            return fail("fit_spreads_zones", "3 × 2 vCPU over 3 zones passes with a 1.5 vCPU server")
+        if not tid(page, "wizard-next").is_disabled():
+            return fail("fit_spreads_zones", "does not block Next")
+        tid(page, "tier-hot-cpu").fill("1")
+        page.wait_for_timeout(200)
+        if tid(page, "fit-err").count():
+            return fail("fit_spreads_zones", f"1 vCPU per zone refused: {tid(page, 'fit-err').first.inner_text()!r}")
+        ok("fit_spreads_zones")
+    finally:
+        rooms["v"] = ROOMS
 
 
 def zones_tier_per_zone(page):
@@ -318,6 +475,7 @@ with sync_playwright() as p:
         except Exception:
             data = {}
         data["servers"] = servers["n"]
+        data["rooms"] = rooms["v"]
         route.fulfill(status=200, content_type="application/json", body=json.dumps(data))
 
     page.route("**/api/cluster_capacity", capacity)
@@ -341,10 +499,19 @@ with sync_playwright() as p:
         lambda: cold_without_warm(page),
         lambda: hot_only_masters(page),
         lambda: warm_ladder(page),
-        lambda: stale_hot_cpu(page),
+        lambda: hot_cpu_survives_preset(page),
+        lambda: cpu_hot_preset_open(page),
+        lambda: cpu_payload_map(page),
+        lambda: cpu_comma_decimal(page),
+        lambda: cpu_floor(page),
+        lambda: fit_room_shown(page),
+        lambda: fit_blocks_on_cpu(page),
+        lambda: fit_blocks_on_memory(page),
+        lambda: cpu_masters_dropped(page),
         lambda: tiered_preset_cpu_total(page),
         lambda: zones_one_server(page),
         lambda: zones_three_servers(page),
+        lambda: fit_spreads_zones(page),
         lambda: zones_tier_per_zone(page),
         lambda: zones_back_to_one(page),
         lambda: zones_two_servers(page),
