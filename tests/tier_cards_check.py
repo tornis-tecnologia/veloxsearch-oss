@@ -302,6 +302,97 @@ def fit_blocks_on_memory(page):
         rooms["v"] = ROOMS
 
 
+def dedicated_closed_by_default(page):
+    """ADR-077 amendment 4: no dedicated pool and no Dashboards size unless
+    asked for — the default path sends today's body."""
+    open_wizard(page)
+    next_step(page)
+    for kind in ("ml", "coord"):
+        if tid(page, f"dedicated-add-{kind}").count() != 1:
+            return fail("dedicated_closed_by_default", f"no add button for {kind}")
+    body = submit(page)
+    if body.get("dedicated") or body.get("dashboards"):
+        return fail("dedicated_closed_by_default", f"dedicated={body.get('dedicated')!r} dashboards={body.get('dashboards')!r}")
+    ok("dedicated_closed_by_default")
+
+
+def ml_payload(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "dedicated-add-ml").click()
+    if tid(page, "dedicated-ml-cpu").get_attribute("placeholder") != "2":
+        return fail("ml_payload", f"suggested CPU {tid(page, 'dedicated-ml-cpu').get_attribute('placeholder')!r}, not 2")
+    tid(page, "dedicated-ml-cpu").fill("3")
+    body = submit(page)
+    if body.get("dedicated") != {"ml": {"nodes": 1, "memory": "4Gi", "disk": "20Gi"}}:
+        return fail("ml_payload", f"dedicated={body.get('dedicated')!r}")
+    if (body.get("cpu") or {}).get("ml") != "3":
+        return fail("ml_payload", f"cpu={body.get('cpu')!r}")
+    ok("ml_payload")
+
+
+def coord_counts_for_masters(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "dedicated-add-coord").click()
+    tid(page, "dedicated-coord-nodes").fill("3")
+    page.wait_for_timeout(200)
+    if not tid(page, "tier-masters").is_visible():
+        return fail("coord_counts_for_masters", "3 hot + 3 coordinating shows no masters")
+    tid(page, "dedicated-coord-nodes").fill("2")
+    page.wait_for_timeout(200)
+    if tid(page, "tier-masters").count() and tid(page, "tier-masters").is_visible():
+        return fail("coord_counts_for_masters", "3 hot + 2 coordinating shows masters")
+    ok("coord_counts_for_masters")
+
+
+def dashboards_sizing_payload(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "dashboards-memory").fill("2Gi")
+    tid(page, "dashboards-replicas").fill("2")
+    body = submit(page)
+    if body.get("dashboards") != {"memory": "2Gi", "replicas": 2}:
+        return fail("dashboards_sizing_payload", f"dashboards={body.get('dashboards')!r}")
+    ok("dashboards_sizing_payload")
+
+
+def dedicated_field_errors(page):
+    """A field the server would refuse is an inline error that blocks the
+    step — a blank count never becomes NaN in the body."""
+    cases = [
+        ("dedicated-ml-nodes", ""), ("dedicated-ml-nodes", "0"), ("dedicated-ml-disk", "1Gi"),
+        ("dashboards-memory", "256Mi"), ("dashboards-replicas", "4"),
+    ]
+    for field, value in cases:
+        open_wizard(page)
+        next_step(page)
+        if field.startswith("dedicated-ml"):
+            tid(page, "dedicated-add-ml").click()
+        tid(page, field).fill(value)
+        page.wait_for_timeout(200)
+        if not tid(page, "wizard-next").is_disabled():
+            return fail("dedicated_field_errors", f"{field}={value!r} does not block Next")
+        if field.startswith("dedicated-ml") and not tid(page, "dedicated-card-ml").locator(".hint").filter(has_text=" ").count():
+            return fail("dedicated_field_errors", f"{field}={value!r}: no error under the card")
+    ok("dedicated_field_errors")
+
+
+def dedicated_fit_blocks(page):
+    open_wizard(page)
+    next_step(page)
+    tid(page, "dedicated-add-ml").click()
+    tid(page, "dedicated-ml-nodes").fill("4")
+    tid(page, "dedicated-ml-cpu").fill("7")
+    try:
+        tid(page, "dedicated-card-ml").locator('[data-testid="fit-err"]').wait_for(timeout=15000)
+    except Exception:
+        return fail("dedicated_fit_blocks", "no fit error on the ML card for 4 x 7 vCPU on 3 x 8 vCPU")
+    if not tid(page, "wizard-next").is_disabled():
+        return fail("dedicated_fit_blocks", "the ML fit error does not block Next")
+    ok("dedicated_fit_blocks")
+
+
 def cpu_masters_dropped(page):
     open_wizard(page)
     next_step(page)
@@ -516,6 +607,12 @@ with sync_playwright() as p:
         lambda: zones_back_to_one(page),
         lambda: zones_two_servers(page),
         lambda: zones_error_per_zone(page),
+        lambda: dedicated_closed_by_default(page),
+        lambda: ml_payload(page),
+        lambda: coord_counts_for_masters(page),
+        lambda: dashboards_sizing_payload(page),
+        lambda: dedicated_field_errors(page),
+        lambda: dedicated_fit_blocks(page),
     ):
         try:
             check()

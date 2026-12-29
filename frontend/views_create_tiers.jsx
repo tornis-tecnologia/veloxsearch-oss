@@ -135,13 +135,14 @@ export function cpuError(value, minMillis, maxMillis, label, t) {
  *  only while the deployment gets them; `null` when none — an untouched
  *  create sends today's body. `hot` is hot's CPU in effect when the server
  *  would not derive it (see `CreateView`). */
-export function cpuPayload({ hot, tiers, masters, dashboards, showMasters }) {
+export function cpuPayload({ hot, tiers, masters, dashboards, showMasters, dedicated = {} }) {
   const out = {};
   const put = (k, v) => { const c = normCpu(v); if (c) out[k] = c; };
   put("nodes", hot);
   COLD_TIERS.forEach(t => tiers[t] && put(t, tiers[t].cpu));
   if (showMasters) put("masters", masters);
   put("dashboards", dashboards);
+  DEDICATED.forEach(k => dedicated[k] && put(k, dedicated[k].cpu));
   return Object.keys(out).length ? out : null;
 }
 
@@ -213,8 +214,85 @@ export function tierNodes(tiers, hot, zones = 1) {
   return zones * COLD_TIERS.reduce((n, t) => n + (tiers[t] ? int(tiers[t].nodes) || 0 : 0), int(hot.nodes) || 0);
 }
 
-export function hasMasters(tiers, hot, defaults, zones = 1) {
-  return tierNodes(tiers, hot, zones) > defaults.masters.above;
+export function hasMasters(tiers, hot, defaults, zones = 1, dedicated = {}) {
+  return tierNodes(tiers, hot, zones) + dedicatedNodes(dedicated) > defaults.masters.above;
+}
+
+/** The dedicated pools (ADR-077 amendment 4), in render order. */
+export const DEDICATED = ["ml", "coord"];
+const dedRule = (defaults, kind) =>
+  (defaults.dedicated || TIER_DEFAULTS_FALLBACK.dedicated).find(r => r.pool === kind);
+
+/** Every node of the dedicated pools open in the form: their count is the
+ *  total, not per zone (they hold no shards). */
+export function dedicatedNodes(dedicated) {
+  return DEDICATED.reduce((n, k) => n + (dedicated && dedicated[k] ? int(dedicated[k].nodes) || 0 : 0), 0);
+}
+
+/** A dedicated card as opened: the pool's defaults, the CPU blank (= the
+ *  suggestion from its memory). */
+export function openDedicated(defaults, kind) {
+  const r = dedRule(defaults, kind);
+  return { nodes: String(r.nodes), memory: r.memory, disk: r.disk, cpu: "" };
+}
+
+/** A dedicated pool's CPU suggestion: `tiers::cpu_for` on its memory. */
+export function dedicatedCpuSuggestion(row, kind, defaults) {
+  return derivedCpu(row.memory, dedRule(defaults, kind).gb_per_vcpu, defaults.min_cpu_millis);
+}
+
+/** Why a dedicated card's fields are refused — the rules of
+ *  `api::parse_dedicated` — keyed `<kind>.<field>`. */
+export function dedicatedErrors(dedicated, defaults, t) {
+  const err = {};
+  DEDICATED.forEach(kind => {
+    const row = dedicated && dedicated[kind];
+    if (!row) return;
+    const r = dedRule(defaults, kind);
+    const label = t[`dedicated_${kind}`];
+    const n = int(row.nodes);
+    if (!(n >= 1 && n <= r.max_nodes)) err[`${kind}.nodes`] = fill(t.dedicated_err_nodes, label, r.max_nodes);
+    const mem = qtyBytes(row.memory);
+    if (!(mem >= GiB && mem <= 62 * GiB)) err[`${kind}.memory`] = fill(t.dedicated_err_memory, label);
+    if (!(qtyBytes(row.disk) >= qtyBytes(r.min_disk))) err[`${kind}.disk`] = fill(t.dedicated_err_disk, label, r.min_disk);
+    const c = cpuError(row.cpu, defaults.min_cpu_millis, 0, label, t);
+    if (c) err[`${kind}.cpu`] = c.text;
+  });
+  return err;
+}
+
+/** The body's `dedicated`: each open card's size, `null` when none is open. */
+export function dedicatedPayload(dedicated) {
+  const out = {};
+  DEDICATED.forEach(kind => {
+    const row = dedicated && dedicated[kind];
+    if (row) out[kind] = { nodes: int(row.nodes), memory: row.memory.trim(), disk: row.disk.trim() };
+  });
+  return Object.keys(out).length ? out : null;
+}
+
+/** Dashboards' memory and replicas as typed — blank = the default — and the
+ *  body's `dashboards` with only what was typed. */
+export function dashboardsErrors({ memory, replicas }, defaults, t) {
+  const err = {};
+  // Field by field over the fallback: a server older than amendment 4 sends
+  // a `dashboards` row without these.
+  const d = { ...TIER_DEFAULTS_FALLBACK.dashboards, ...defaults.dashboards };
+  if (String(memory || "").trim() && !(qtyBytes(memory) >= qtyBytes(d.min_memory))) {
+    err["dashboards.memory"] = fill(t.dashboards_err_memory, d.min_memory);
+  }
+  if (String(replicas || "").trim()) {
+    const n = int(replicas);
+    if (!(n >= 1 && n <= d.max_replicas)) err["dashboards.replicas"] = fill(t.dashboards_err_replicas, d.max_replicas);
+  }
+  return err;
+}
+
+export function dashboardsPayload({ memory, replicas }) {
+  const out = {};
+  if (String(memory || "").trim()) out.memory = memory.trim();
+  if (String(replicas || "").trim()) out.replicas = int(replicas);
+  return Object.keys(out).length ? out : null;
 }
 
 export function tierDaysTotal(tiers) {
@@ -564,17 +642,78 @@ export function MastersLine({ defaults, cpu = "", onCpu = () => {}, errors = {},
   );
 }
 
-/** Dashboards, which every deployment gets, with its CPU (amendment 3). */
-export function DashboardsLine({ defaults, cpu = "", onCpu = () => {}, errors = {}, lang }) {
+/** Dashboards, which every deployment gets, with its CPU (amendment 3),
+ *  memory and replicas (amendment 4); blank = the default as placeholder. */
+export function DashboardsLine({ defaults, cpu = "", onCpu = () => {}, memory = "", onMemory = () => {},
+  replicas = "", onReplicas = () => {}, errors = {}, lang }) {
   const t = STR[lang];
+  const d = { ...TIER_DEFAULTS_FALLBACK.dashboards, ...defaults.dashboards };
   return (
     <div className="tier-line" data-testid="tier-dashboards">
       <p className="hint">{t.dashboards_line}</p>
       <div className="tier-card-grid">
-        <CpuField id="cpu-dashboards" testid="cpu-dashboards" value={cpu} suggestion={defaults.dashboards.cpu}
+        <CpuField id="cpu-dashboards" testid="cpu-dashboards" value={cpu} suggestion={d.cpu}
           onChange={onCpu} invalid={errors["dashboards.cpu"] || errors["dashboards.fit"]} t={t} />
+        <Field label={t.node_mem} htmlFor="dashboards-memory">
+          <input id="dashboards-memory" className={`input mono${errors["dashboards.memory"] ? " invalid" : ""}`}
+            data-testid="dashboards-memory" placeholder={d.memory} value={memory} onChange={e => onMemory(e.target.value)} />
+        </Field>
+        <Field label={t.dashboards_replicas} htmlFor="dashboards-replicas">
+          <input id="dashboards-replicas" className={`input mono${errors["dashboards.replicas"] ? " invalid" : ""}`}
+            inputMode="numeric" data-testid="dashboards-replicas" placeholder="1" value={replicas}
+            onChange={e => onReplicas(e.target.value)} />
+        </Field>
       </div>
-      <Err errors={errors} keys={["dashboards.cpu", "dashboards.fit"]} />
+      <Err errors={errors} keys={["dashboards.cpu", "dashboards.memory", "dashboards.replicas", "dashboards.fit"]} />
+    </div>
+  );
+}
+
+/** A dedicated ML or coordinating pool (ADR-077 amendment 4): collapsed
+ *  behind "+ Add", or its nodes, memory, CPU and disk with "Remove". */
+export function DedicatedCard({ kind, value, onChange, defaults, errors = {}, lang }) {
+  const t = STR[lang];
+  const head = (
+    <div className="tier-card-head">
+      <b>{t[`dedicated_${kind}`]}</b>
+      <span className="hint">{t[`dedicated_${kind}_desc`]}</span>
+      {value && (
+        <Btn variant="ghost" size="sm" data-testid={`dedicated-remove-${kind}`} style={{ marginLeft: "auto" }}
+          onClick={() => onChange(null)}>{t.tier_remove}</Btn>
+      )}
+    </div>
+  );
+  if (!value) {
+    return (
+      <div className="tier-card collapsed" data-testid={`dedicated-card-${kind}`}>
+        {head}
+        <button type="button" className="btn-link" data-testid={`dedicated-add-${kind}`}
+          onClick={() => onChange(openDedicated(defaults, kind))}>
+          <Icon name="plus" size={13} /> {t.dedicated_add}
+        </button>
+      </div>
+    );
+  }
+  const set = patch => onChange({ ...value, ...patch });
+  const input = (field, label, mode) => (
+    <Field label={label} htmlFor={`dedicated-${kind}-${field}`}>
+      <input id={`dedicated-${kind}-${field}`} className={`input mono${errors[`${kind}.${field}`] ? " invalid" : ""}`}
+        inputMode={mode} data-testid={`dedicated-${kind}-${field}`} value={value[field]}
+        onChange={e => set({ [field]: e.target.value })} />
+    </Field>
+  );
+  return (
+    <div className="tier-card" data-testid={`dedicated-card-${kind}`}>
+      {head}
+      <div className="tier-card-grid">
+        {input("nodes", t.tier_nodes, "numeric")}
+        {input("memory", t.node_mem)}
+        <CpuField id={`dedicated-${kind}-cpu`} testid={`dedicated-${kind}-cpu`} value={value.cpu}
+          suggestion={dedicatedCpuSuggestion(value, kind, defaults)} onChange={cpu => set({ cpu })}
+          invalid={errors[`${kind}.cpu`] || errors[`${kind}.fit`]} t={t} />
+        {input("disk", t.disk)}
+      </div>
+      <Err errors={errors} keys={["nodes", "memory", "disk", "cpu", "fit"].map(f => `${kind}.${f}`)} />
     </div>
   );
 }
@@ -632,14 +771,13 @@ export function fitPods(rooms, pods) {
   return null;
 }
 
-/** Dashboards' memory request (`k8s::DASHBOARDS_MEM_REQUEST`). */
-const DASHBOARDS_MEM = "512Mi";
 
 /** Every pod the wizard's deployment starts, for the fit: each card's nodes
  *  (per zone × zones) at its CPU in effect — typed, or the suggestion a
  *  blank field stands for — and its memory; the masters while they are
- *  shown; one Dashboards pod. */
-export function wizardPods({ hot, tiers, tiered, showMasters, masters, dashboards, defaults, zones = 1 }) {
+ *  shown; the dedicated pools; Dashboards' replicas at its memory. */
+export function wizardPods({ hot, tiers, tiered, showMasters, masters, dashboards, defaults, zones = 1,
+  dedicated = {}, dashboardsMemory = "", dashboardsReplicas = "" }) {
   const out = [];
   // Zones spread every OpenSearch pool one per server (`Topology::demand`).
   const spread = zones > 1;
@@ -658,7 +796,13 @@ export function wizardPods({ hot, tiers, tiered, showMasters, masters, dashboard
     add(tier, (int(row.nodes) || 0) * zones, eff(row.cpu, derivedCpu(row.memory, r.gb_per_vcpu, defaults.min_cpu_millis)), row.memory);
   });
   if (showMasters) add("masters", defaults.masters.count, eff(masters, mastersCpuSuggestion(defaults)), defaults.masters.memory);
-  add("dashboards", 1, eff(dashboards, defaults.dashboards.cpu), DASHBOARDS_MEM, false);
+  DEDICATED.forEach(kind => {
+    const row = dedicated[kind];
+    if (row) add(kind, int(row.nodes) || 0, eff(row.cpu, dedicatedCpuSuggestion(row, kind, defaults)), row.memory);
+  });
+  // Dashboards' memory is request = limit (amendment 4): its pods at that.
+  add("dashboards", int(dashboardsReplicas) || 1, eff(dashboards, defaults.dashboards.cpu),
+    String(dashboardsMemory).trim() || defaults.dashboards.memory || TIER_DEFAULTS_FALLBACK.dashboards.memory, false);
   return out;
 }
 
@@ -667,7 +811,8 @@ export function wizardPods({ hot, tiers, tiered, showMasters, masters, dashboard
 export function fitErrors(fit, t, lang) {
   if (!fit) return {};
   const key = fit.pool === "nodes" ? "hot" : fit.pool;
-  const label = { hot: t.tier_hot, warm: t.tier_warm, cold: t.tier_cold, masters: t.tier_masters_label, dashboards: "Dashboards" }[key] || key;
+  const label = { hot: t.tier_hot, warm: t.tier_warm, cold: t.tier_cold, masters: t.tier_masters_label, dashboards: "Dashboards",
+    ml: t.dedicated_ml, coord: t.dedicated_coord }[key] || key;
   if (fit.spread) {
     return { [`${key}.fit`]: fill(t.fit_err_spread, label, fit.pods, fmtCpu(fit.cpu), fmtQty(String(fit.mem), lang)) };
   }
