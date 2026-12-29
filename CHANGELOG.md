@@ -14,11 +14,17 @@ are called out explicitly.
   masters and Dashboards — has a CPU field that is always open: blank takes
   the suggestion shown (a preset's own CPU, else 1 vCPU per 4 / 8 / 16 GB of
   memory; Dashboards 250m), and what is typed is the request, with the limit
-  twice it. At least 500m (100m for Dashboards), and not more than the
-  largest server has. `POST /api/create_cluster` and `/api/save_cluster`
-  take a `cpu` map; `GET /api/cluster_capacity` gains
-  `max_server_cpu_millis`, `GET /api/tier_defaults` gains `dashboards`.
-  Existing deployments keep their Dashboards CPU.
+  twice it. At least 500m (100m for Dashboards). `POST /api/create_cluster`
+  and `/api/save_cluster` take a `cpu` map; `GET /api/tier_defaults` gains
+  `dashboards`. Existing deployments keep their Dashboards CPU.
+- **A create or save must fit what the servers have free** (ADR-077
+  amendment 3). For the console admin, every pod a create starts (and, on a
+  save, every pod of a pool whose CPU, memory or node count changes) must fit
+  a server's free room — allocatable less what its pods already request, less
+  10% kept for the system (at least 500m of CPU and 2 GiB of memory) — CPU and
+  memory together. The wizard shows the free room and marks the pool that
+  does not fit before Next; the API refuses it with a 400 naming the pool.
+  `GET /api/cluster_capacity` gains `rooms`.
 - **Availability zones at create** (ADR-077 amendment 2). On a cluster with 2
   or more servers, the console admin picks in the wizard how many servers a
   deployment spreads over (1 to 3; 3 by default from 3 servers). Node counts
