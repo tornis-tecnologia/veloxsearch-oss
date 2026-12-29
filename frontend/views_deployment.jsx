@@ -36,7 +36,9 @@ import { AgentCatalogue } from "./views_integration_v2.jsx";
 import { ActivityPanel, ActivityDetails, lockReason, LockNotice } from "./views_activity.jsx";
 import { relAge } from "./views_status.jsx";
 import { Popup } from "./alerts.jsx";
-import { lifecycleWalk } from "./views_create_tiers.jsx";
+import {
+  lifecycleWalk, normCpu, cpuError, cpuLimit, cpuMillis, presetRequest, derivedCpu, TIER_DEFAULTS_FALLBACK,
+} from "./views_create_tiers.jsx";
 
 function fmt(s, ...args) {
   return args.reduce((acc, v, i) => acc.replaceAll(`{${i}}`, v), s || "");
@@ -687,6 +689,19 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
   // The JVM heap is operator-managed (#55/ADR-035): resolved from the backend
   // so the UI never computes the rule.
   const [jvmHeap, setJvmHeap] = useState(d.heap || sizeMeta(size).heap);
+  // CPU per pool (ADR-077 amendment 3): what the person typed, by pool name;
+  // a pool not typed shows the CPU it runs with — hot's follows a size or
+  // memory change, since the server no longer re-derives it.
+  const [cpuTyped, setCpuTyped] = useState({});
+  const [maxCpu, setMaxCpu] = useState(0);
+  useEffect(() => {
+    let live = true;
+    // Admin only (a tenant gets a 403 and no ceiling; the server checks too).
+    API.clusterCapacity()
+      .then((c) => { if (live && c) setMaxCpu(c.max_server_cpu_millis || 0); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, []);
   useEffect(() => {
     let live = true;
     API.customSizing(mem, "")
@@ -708,16 +723,46 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
   const diskShrink = curBytes != null && newBytes != null && newBytes < curBytes;
 
   const base = ["small", "medium", "large"].includes(d.size) ? d.size : "small";
+
+  // The resources table: every pool the CR has, then Dashboards.
+  const minCpu = TIER_DEFAULTS_FALLBACK.min_cpu_millis;
+  const pools = [
+    ...(d.pools || []).map(p => ({ ...p, min: minCpu })),
+    ...(d.dashboards_cpu ? [{ name: "dashboards", replicas: null, memory: "", disk: "", cpu: d.dashboards_cpu, cpu_limit: d.dashboards_cpu_limit, min: TIER_DEFAULTS_FALLBACK.dashboards.min_cpu_millis }] : []),
+  ];
+  const tieredDep = pools.some(p => p.name === "warm" || p.name === "cold");
+  const memRead = d.mem || preset.mem;
+  // Hot untouched follows the suggestion: a preset picked (its memory with
+  // it) suggests its own CPU — from memory on a tiered deployment, as at
+  // create — and a memory typed suggests the CPU it derives.
+  const hotFollow = (read) => {
+    if (size !== base && mem === sizeMeta(size).mem) return tieredDep ? derivedCpu(mem, 4, minCpu) : presetRequest(size);
+    if (mem !== memRead) return derivedCpu(mem, 4, minCpu) || read;
+    return read;
+  };
+  const cpuShown = p => cpuTyped[p.name] ?? (p.name === "nodes" ? hotFollow(p.cpu) : p.cpu);
+  const cpuInEffect = p => normCpu(cpuTyped[p.name]) || (p.name === "nodes" ? hotFollow(p.cpu) : p.cpu);
+  const sameCpu = (a, b) => { const x = cpuMillis(a); return x !== null && !Number.isNaN(x) && x === cpuMillis(b); };
+  const poolLabel = n => n === "nodes" ? t.tier_hot : n === "dashboards" ? "Dashboards"
+    : n === "masters" ? t.tier_masters_short : (t[`tier_${n}`] || n);
+  const cpuErrs = Object.fromEntries(pools
+    .map(p => [p.name, cpuError(cpuTyped[p.name], p.min, maxCpu, poolLabel(p.name), { ...t, tier_err_cpu: t.cfg_err_cpu })])
+    .filter(([, e]) => e));
+  const cpuChanged = pools.filter(p => !sameCpu(cpuInEffect(p), p.cpu));
+  const cpuInvalid = Object.keys(cpuErrs).length > 0;
+
   const dirty = size !== base
     || mem !== (d.mem || preset.mem)
     || disk !== (d.disk || preset.disk)
-    || extra !== (d.extra_config || "");
+    || extra !== (d.extra_config || "")
+    || cpuChanged.length > 0;
 
   function reset() {
     setSize(base);
     setMem(d.mem || preset.mem);
     setDisk(d.disk || preset.disk);
     setExtra(d.extra_config || "");
+    setCpuTyped({});
   }
 
   async function save() {
@@ -730,6 +775,9 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
         nodes: String(d.hot_replicas || preset.nodes),
         memory: mem, disk, config: extra,
         monitors: (d.monitors || []).join(","),
+        // Only the pools whose CPU changes (ADR-077 am. 3): the server keeps
+        // every other pool's CPU as read, so nothing else restarts for it.
+        cpu: cpuChanged.length ? Object.fromEntries(cpuChanged.map(p => [p.name, normCpu(cpuInEffect(p))])) : null,
       });
     } catch (e) { /* the shell toasted it */ }
     finally { setBusy(false); }
@@ -741,9 +789,9 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
 
       <FormSection title={t.cfg_h_size} desc={t.cfg_d_size} testid="cfg-size"
         actions={<>
-          <Btn variant="primary" icon="check" disabled={busy || diskShrink || !dirty || !!locked}
+          <Btn variant="primary" icon="check" disabled={busy || diskShrink || cpuInvalid || !dirty || !!locked}
             data-testid="edit-save" onClick={() => setConfirm(true)}>{busy ? t.saving : t.save}</Btn>
-          {dirty && <Btn variant="outline" disabled={busy} onClick={reset}>{t.discard}</Btn>}
+          {dirty && <Btn variant="outline" disabled={busy} data-testid="edit-discard" onClick={reset}>{t.discard}</Btn>}
           {dirty && <span className="hint">{t.cfg_unsaved}</span>}
         </>}>
         <Field label={t.size} htmlFor="cfg-size">
@@ -763,6 +811,39 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
             this"; a fact says you cannot, and why. */}
         <FactField label={t.node_count} value={<span data-testid="edit-nodes">{fmt(t.cfg_nodes_fact, d.node_count || preset.nodes)}</span>} />
         <FactField label={t.jvm} value={<span data-testid="edit-heap"><b>{fmtQty(jvmHeap, lang)}</b> <span className="hint" style={{ display: "inline" }}>{t.cfg_heap_fact.replace("{0}", "")}</span></span>} />
+      </FormSection>
+
+      <FormSection title={t.cfg_h_pools} desc={t.cfg_d_pools} testid="cfg-pools">
+        {pools.length === 0 ? <p className="hint">{t.ov_gathering}</p> : (
+          <table className="dtable pool-table">
+            <thead>
+              <tr><th>{t.cfg_pool}</th><th>{t.node_count}</th><th>{t.node_mem}</th><th>{t.disk}</th><th>{t.cpu_label}</th><th>{t.cfg_cpu_limit}</th></tr>
+            </thead>
+            <tbody>
+              {pools.map(p => (
+                <tr key={p.name} data-testid={`pool-row-${p.name}`}>
+                  <td>{poolLabel(p.name)}</td>
+                  <td className="mono">{p.replicas ?? "—"}</td>
+                  <td className="mono">{p.memory ? fmtQty(p.memory, lang) : "—"}</td>
+                  <td className="mono">{p.disk ? fmtQty(p.disk, lang) : "—"}</td>
+                  <td>
+                    <input className={`input mono${cpuErrs[p.name] ? " invalid" : ""}`} inputMode="decimal"
+                      aria-label={`${t.cpu_label} ${poolLabel(p.name)}`} data-testid={`pool-cpu-${p.name}`}
+                      disabled={!!locked} value={cpuShown(p)}
+                      onChange={e => setCpuTyped({ ...cpuTyped, [p.name]: e.target.value })} />
+                  </td>
+                  <td className="mono" data-testid={`pool-cpu-limit-${p.name}`}>
+                    {sameCpu(cpuInEffect(p), p.cpu) ? p.cpu_limit : cpuLimit(cpuInEffect(p))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {Object.entries(cpuErrs).map(([k, e]) => (
+          <div key={k} className="hint" style={{ color: "var(--danger-text)", marginTop: 4 }}
+            data-testid={e.kind === "ceiling" ? "cpu-err-ceiling" : undefined}>{e.text}</div>
+        ))}
       </FormSection>
 
       <FormSection title={t.cfg_h_adv} desc={t.cfg_d_adv} testid="cfg-advanced">
@@ -803,9 +884,15 @@ function ConfigTab({ d, lang, onSave, onToast, locked, onDeleteRequest, onRestar
 
       {/* A save restarts the nodes: state the blast radius before acting. */}
       <Confirm open={confirm} title={t.edit_confirm_h} body={t.edit_confirm_p}
-        confirmLabel={t.save} cancelLabel={t.cancel} icon="check" variant="primary"
+        confirmLabel={t.save} cancelLabel={t.cancel} icon="check" variant="primary" confirmTestid="edit-confirm"
         onCancel={() => setConfirm(false)}
-        onConfirm={() => { setConfirm(false); save(); }} />
+        onConfirm={() => { setConfirm(false); save(); }}>
+        {cpuChanged.length > 0 && (
+          <p className="hint" data-testid="confirm-restart-pools">
+            {t.cfg_cpu_restart.replace("{0}", cpuChanged.map(p => poolLabel(p.name)).join(", "))}
+          </p>
+        )}
+      </Confirm>
     </div>
   );
 }

@@ -734,6 +734,8 @@ button.badge { cursor: pointer; }
 /* node table */
 .node-table td.nm { font-family: var(--font-mono); }
 .node-table .mini { min-width: 140px; }
+/* Config tab: CPU per pool (ADR-077 amendment 3) — a narrow quantity input. */
+.pool-table .input { max-width: 120px; }
 
 /* sparkline grid */
 .spark-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }

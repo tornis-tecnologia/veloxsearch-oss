@@ -87,7 +87,7 @@ export function normCpu(q) {
   return String(q ?? "").trim().replace(",", ".");
 }
 
-function cpuMillis(q) {
+export function cpuMillis(q) {
   const s = normCpu(q);
   if (!s) return null;
   if (/^\d+m$/.test(s)) return parseInt(s, 10);
