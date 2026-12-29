@@ -153,12 +153,14 @@ pub struct FitError {
     pub max_mem_bytes: u64,
 }
 
-/// `4`, `3.5`, `750m` — a CPU as the forms write it.
+/// `4`, `3.5`, `0.75`, `23.53` — cores, to two decimals, truncated (a free
+/// room never reads more than the server has).
 pub fn fmt_cpu(millis: u64) -> String {
-    match millis {
-        m if m % 1000 == 0 => (m / 1000).to_string(),
-        m if m % 100 == 0 => format!("{}.{}", m / 1000, (m % 1000) / 100),
-        m => format!("{m}m"),
+    let (whole, frac) = (millis / 1000, (millis % 1000) / 10);
+    match frac {
+        0 => whole.to_string(),
+        f if f % 10 == 0 => format!("{whole}.{}", f / 10),
+        f => format!("{whole}.{f:02}"),
     }
 }
 
@@ -755,6 +757,17 @@ mod tests {
         let given = with_give_back(&rooms, &back);
         assert_eq!(given, vec![room("a", 1200, 66 * GI)]);
         assert_eq!(fit(&given, &pod), Ok(()));
+    }
+
+    /// The fit's text writes cores, never millicores beside "vCPU"; a free
+    /// room is truncated, so it never reads more than the server has.
+    #[test]
+    fn fmt_cpu_writes_cores() {
+        assert_eq!(fmt_cpu(4000), "4");
+        assert_eq!(fmt_cpu(3500), "3.5");
+        assert_eq!(fmt_cpu(750), "0.75");
+        assert_eq!(fmt_cpu(23535), "23.53");
+        assert_eq!(fmt_cpu(0), "0");
     }
 
     #[test]

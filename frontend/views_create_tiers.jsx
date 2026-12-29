@@ -587,11 +587,12 @@ export function lineCpuErrors({ masters, dashboards, showMasters, defaults, t })
   return err;
 }
 
-/** `4`, `3.5`, `750m` — a CPU as `capacity::fmt_cpu` writes it. */
+/** `4`, `3.5`, `0.75`, `23.53` — cores, two decimals truncated, as
+ *  `capacity::fmt_cpu` writes them. */
 function fmtCpu(m) {
-  if (m % 1000 === 0) return String(m / 1000);
-  if (m % 100 === 0) return (m / 1000).toFixed(1);
-  return `${m}m`;
+  const whole = Math.floor(m / 1000), frac = Math.floor((m % 1000) / 10);
+  if (frac === 0) return String(whole);
+  return frac % 10 === 0 ? `${whole}.${frac / 10}` : `${whole}.${String(frac).padStart(2, "0")}`;
 }
 
 /** Whether `pods` ({pool, cpu, mem}) fit `rooms` (`cluster_capacity.rooms`):
