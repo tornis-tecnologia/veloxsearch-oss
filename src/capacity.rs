@@ -662,7 +662,7 @@ async fn longhorn_disks(client: &Client) -> Result<BTreeMap<String, (u64, u64)>>
 
 /// Parse a K8s CPU quantity to **millicores**: `"500m"`, `"2"`, nanocores
 /// `"123456789n"` (metrics-server) and the rarer `u`/`k` suffixes.
-fn parse_cpu_millis(s: &str) -> u64 {
+pub(crate) fn parse_cpu_millis(s: &str) -> u64 {
     let s = s.trim();
     let num = |n: &str| n.trim().parse::<f64>().unwrap_or(0.0);
     if let Some(n) = s.strip_suffix('n') {

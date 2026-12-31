@@ -4105,6 +4105,108 @@ pub async fn activity_log(dep: &Deployment, limit: usize) -> Result<Vec<Activity
     Ok(out)
 }
 
+/// `k=v,…` for a `matchLabels` map: the label selector a list takes.
+fn selector_of(labels: &BTreeMap<String, String>) -> String {
+    labels
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// What each pod uses now, from `metrics.k8s.io` `PodMetrics`, summed over its
+/// containers: `(cpu millicores, memory bytes)` by pod name.
+fn pod_usage(items: &[DynamicObject]) -> BTreeMap<String, (u64, u64)> {
+    let mut out = BTreeMap::new();
+    for item in items {
+        let Some(name) = item.metadata.name.clone() else {
+            continue;
+        };
+        let mut sum = (0u64, 0u64);
+        for c in item
+            .data
+            .get("containers")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let at = |k: &str| c.pointer(&format!("/usage/{k}")).and_then(|v| v.as_str());
+            sum.0 += at("cpu").map_or(0, crate::capacity::parse_cpu_millis);
+            sum.1 += at("memory").map_or(0, crate::capacity::parse_qty_bytes);
+        }
+        out.insert(name, sum);
+    }
+    out
+}
+
+/// The Overview's Dashboards rows (ADR-077 amendment 4), by pod name: ready,
+/// phase, usage when sampled, limits summed over the containers. Pure.
+fn dashboards_pod_stats(
+    pods: &[Pod],
+    usage: &BTreeMap<String, (u64, u64)>,
+) -> Vec<crate::api::DashboardsPodStat> {
+    let mut rows: Vec<_> = pods
+        .iter()
+        .map(|pod| {
+            let name = pod.metadata.name.clone().unwrap_or_default();
+            let status = pod.status.as_ref();
+            let ready = status
+                .and_then(|s| s.conditions.as_ref())
+                .is_some_and(|cs| cs.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+            let (mut cpu, mut mem) = (0u64, 0u64);
+            for c in pod.spec.iter().flat_map(|s| s.containers.iter()) {
+                let limits = c.resources.as_ref().and_then(|r| r.limits.as_ref());
+                let q = |k: &str| limits.and_then(|l| l.get(k)).map(|q| q.0.clone());
+                cpu += q("cpu").map_or(0, |v| crate::capacity::parse_cpu_millis(&v));
+                mem += q("memory").map_or(0, |v| crate::capacity::parse_qty_bytes(&v));
+            }
+            let used = usage.get(&name);
+            crate::api::DashboardsPodStat {
+                ready,
+                phase: status.and_then(|s| s.phase.clone()).unwrap_or_default(),
+                cpu_used_millis: used.map(|u| u.0),
+                mem_used_bytes: used.map(|u| u.1),
+                cpu_limit_millis: cpu,
+                mem_limit_bytes: mem,
+                name,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    rows
+}
+
+/// The deployment's Dashboards pods for the Overview, found through its
+/// Deployment's own selector (a name prefix would take a neighbour named
+/// `<name>-dashboards…`'s pods). Best-effort: any failure is an empty list,
+/// and metrics off leaves usage unknown.
+pub async fn dashboards_pods(dep: &Deployment) -> Vec<crate::api::DashboardsPodStat> {
+    use k8s_openapi::api::apps::v1::Deployment as Apps;
+    let Ok(client) = client().await else {
+        return Vec::new();
+    };
+    let apps: Api<Apps> = Api::namespaced(client.clone(), dep.namespace());
+    let Ok(Some(d)) = apps.get_opt(&format!("{}-dashboards", dep.name())).await else {
+        return Vec::new();
+    };
+    let Some(labels) = d.spec.and_then(|s| s.selector.match_labels) else {
+        return Vec::new();
+    };
+    let lp = ListParams::default().labels(&selector_of(&labels));
+    let pods: Api<Pod> = Api::namespaced(client.clone(), dep.namespace());
+    let Ok(pods) = pods.list(&lp).await else {
+        return Vec::new();
+    };
+    let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "PodMetrics");
+    let metrics: Api<DynamicObject> =
+        Api::namespaced_with(client, dep.namespace(), &ApiResource::from_gvk(&gvk));
+    let usage = match metrics.list(&lp).await {
+        Ok(list) => pod_usage(&list.items),
+        Err(_) => BTreeMap::new(),
+    };
+    dashboards_pod_stats(&pods.items, &usage)
+}
+
 /// Is the deployment's Dashboards Deployment serving? (ADR-050.)
 ///
 /// A cluster whose UI is down has not finished coming up — the wizard hands the
@@ -11998,6 +12100,57 @@ mod tests {
         )
         .unwrap();
         assert!(gone.pools().iter().all(|p| p.kind != PoolKind::Ml));
+    }
+
+    /// The Overview lists Dashboards' pods beside the OpenSearch nodes: each
+    /// with its readiness, what it uses (metrics.k8s.io, summed over its
+    /// containers; unknown when metrics are off) and its limits.
+    #[test]
+    fn dashboards_pods_carry_readiness_usage_and_limits() {
+        let pod = |name: &str, ready: &str, phase: &str| -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": name },
+                "spec": { "containers": [{ "name": "dashboards",
+                    "resources": { "limits": { "cpu": "500m", "memory": "1Gi" } } }] },
+                "status": { "phase": phase,
+                    "conditions": [{ "type": "Ready", "status": ready }] }
+            }))
+            .unwrap()
+        };
+        let pods = [
+            pod("d-dashboards-b", "False", "Pending"),
+            pod("d-dashboards-a", "True", "Running"),
+        ];
+        let metrics: Vec<DynamicObject> = vec![serde_json::from_value(serde_json::json!({
+            "apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+            "metadata": { "name": "d-dashboards-a" },
+            "containers": [
+                { "name": "dashboards", "usage": { "cpu": "120m", "memory": "300Mi" } },
+                { "name": "sidecar", "usage": { "cpu": "5000000n", "memory": "10Mi" } }
+            ]
+        }))
+        .unwrap()];
+        let usage = pod_usage(&metrics);
+        let rows = dashboards_pod_stats(&pods, &usage);
+        assert_eq!(rows.len(), 2);
+        let a = &rows[0];
+        assert_eq!(
+            (a.name.as_str(), a.ready, a.phase.as_str()),
+            ("d-dashboards-a", true, "Running")
+        );
+        assert_eq!(a.cpu_used_millis, Some(125));
+        assert_eq!(a.mem_used_bytes, Some(310 << 20));
+        assert_eq!((a.cpu_limit_millis, a.mem_limit_bytes), (500, 1 << 30));
+        let b = &rows[1];
+        assert_eq!(
+            (b.ready, b.cpu_used_millis, b.mem_used_bytes),
+            (false, None, None)
+        );
+        let labels = BTreeMap::from([
+            ("b".to_string(), "2".to_string()),
+            ("a".to_string(), "1".to_string()),
+        ]);
+        assert_eq!(selector_of(&labels), "a=1,b=2");
     }
 
     /// The save's early refusal sees the pools the same request adds: a CPU

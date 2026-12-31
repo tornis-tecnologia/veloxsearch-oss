@@ -355,3 +355,11 @@ Dashboards' memory was a literal (512Mi request / 1Gi limit). Decisions:
    above 5 OpenSearch nodes without dedicated masters shows that dedicated
    masters are recommended — and proceeds (decision 3). The body names only
    the pools and Dashboards fields that change.
+8. **The Overview lists every pool.** Its node table names each OpenSearch
+   node's pool (`NodeStat.pool`, from `topology::pool_of_pod`), and lists the
+   Dashboards pods beside the nodes (`ClusterMetrics.dashboards`, found
+   through the Dashboards Deployment's own selector, never a name prefix):
+   ready or the phase, and CPU and memory in use over their limits from
+   `metrics.k8s.io` (Dashboards has no JVM heap; unknown, not an error, when
+   metrics are off). The console's ClusterRole may list `metrics.k8s.io`
+   pods for it.

@@ -103,8 +103,12 @@ pub async fn node_stats(deployment: &Deployment) -> Result<ClusterMetrics> {
             let pvc_phase = pvc.map(|p| p.phase.clone()).unwrap_or_default();
             let pvc_capacity_bytes = pvc.map(|p| p.capacity_bytes).unwrap_or(0);
 
+            let pool = crate::topology::pool_of_pod(deployment.name(), &name)
+                .map(|k| k.component().to_string())
+                .unwrap_or_default();
             nodes.push(NodeStat {
                 name,
+                pool,
                 roles: n
                     .get("roles")
                     .and_then(|v| v.as_array())
@@ -165,8 +169,13 @@ pub async fn node_stats(deployment: &Deployment) -> Result<ClusterMetrics> {
         })
     };
 
+    // Dashboards is not an OpenSearch node: its pods come from the cluster,
+    // listed beside the nodes (ADR-077 amendment 4).
+    let dashboards = crate::k8s::dashboards_pods(deployment).await;
+
     Ok(ClusterMetrics {
         nodes,
+        dashboards,
         total_docs,
         store_size_bytes,
         // The real data footprint (summed above, node by node) — what the UI
