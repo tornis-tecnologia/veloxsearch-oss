@@ -143,7 +143,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "pushed $IMAGE:${{ needs.gate.outputs.version }}@$digest"
 
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Keyless: no key exists to leak or rotate. The signature binds the image
       # to the workflow identity that built it, recorded in Rekor. The verify
@@ -209,7 +209,7 @@ jobs:
       # local rebuild that could drift (#232). Attached as a release asset
       # (and attested below); the workflow-artifact upload paths are off.
       - name: Generate the release image SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: docker.io/tornistecnologia/veloxsearch-oss@${{ needs.publish.outputs.digest }}
           format: spdx-json
@@ -217,7 +217,7 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Keyless blob signatures, one Sigstore bundle per asset. The suffix is
       # the point: OpenSSF Scorecard's Signed-Releases check recognizes
@@ -241,7 +241,7 @@ jobs:
       # probe matches, worth the full per-release score on its own (#232).
       - name: Attest build provenance for the release assets
         id: provenance
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             install.yaml
@@ -322,7 +322,7 @@ jobs:
       # v0.10.0 landed on develop's head instead of the released main commit.
       # The tag ruleset forbids moving a v* tag afterwards, so it must be right
       # the first time.
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: v${{ needs.gate.outputs.version }}
           target_commitish: ${{ github.sha }}
